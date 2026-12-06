@@ -71,22 +71,33 @@ class Pipeline:
         return self.store.get(video_id) or job
 
     def resume(self, video_id: str | None = None, wait: bool = False) -> list[Job]:
-        """推进已投稿的任务：等审核 → 推中英双轨字幕 → 校验。"""
+        """推进已投稿的任务：等审核 → 推中英双轨字幕 → 校验。
+
+        `_stage_*` 只改数据库、不改传入的 job 对象，所以每步之后必须重新
+        `store.get()` 再判断下一阶段，否则刚推完字幕就会被判定为「还是
+        published」而跳过校验（和 run() 曾经踩的是同一个坑）。
+        """
         targets = (
             [self.store.get(video_id)]
             if video_id
-            else [j for j in self.store.list() if j.state == State.PUBLISHED]
+            else [
+                j
+                for j in self.store.list()
+                if j.state in (State.PUBLISHED, State.SUBTITLE_PUSHED)
+            ]
         )
         results = []
         for job in targets:
             if job is None:
                 raise PipelineError(f"任务不存在：{video_id}")
             try:
+                job = self.store.get(job.video_id) or job
                 if job.state == State.PUBLISHED:
                     if not self._await_review(job, wait=wait):
-                        results.append(self.store.get(job.video_id) or job)
+                        results.append(job)
                         continue
                     self._stage_push_subtitle(job)
+                    job = self.store.get(job.video_id) or job
                 if job.state == State.SUBTITLE_PUSHED:
                     self._stage_verify(job)
             except Exception as exc:  # noqa: BLE001
@@ -239,14 +250,23 @@ class Pipeline:
         )
 
     def _stage_verify(self, job: Job) -> None:
-        """校验字幕轨确实生效。"""
+        """校验字幕轨确实生效。
+
+        只看人工轨（lan 为 zh/en）。B 站会给中文视频自动挂 `ai-zh`，
+        它不代表我们推的字幕已通过审核——早期版本把它当成功，
+        结果字幕还在审就标成了 done。
+        """
         assert job.bvid, "任务缺少 bvid"
         with BiliClient(self.config.cookie_path) as bili:
             _, cid = bili.archive_ids(job.bvid)
             tracks = bili.list_subtitles(job.bvid, cid)
-        lans = sorted(str(t.get("lan")) for t in tracks)
+        lans = sorted(
+            str(t.get("lan"))
+            for t in tracks
+            if not str(t.get("lan", "")).startswith("ai-")
+        )
         if not lans:
-            # 字幕提交后要过平台审核，审核期间播放器查不到人工字幕轨（只可能有 ai-zh）。
+            # 字幕提交后要过平台审核，审核期间播放器查不到人工字幕轨。
             # 这不代表推送失败——preSave 成功即已注册。保持 subtitle_pushed，
             # 后续用 `vtrans resume` 复查即可，不抛异常。
             print(
