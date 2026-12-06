@@ -13,7 +13,7 @@ from pathlib import Path
 from . import fetch as fetch_mod
 from . import publish as publish_mod
 from . import subtitle as sub_mod
-from .bili import BiliClient, BiliError
+from .bili import STATE_PASSED, BiliClient, BiliError
 from .config import LAN_EN, LAN_ZH, Config
 from .domain import DomainProfile
 from .state import Job, State, Store
@@ -37,10 +37,18 @@ class Pipeline:
     # ---------- 入口 ----------
 
     def run(self, url: str, dry_run: bool = False) -> Job:
-        """跑完投稿为止；字幕推送留给 resume（需等审核）。"""
+        """跑到字幕生效为止：下载 → 字幕 → 翻译 → 投稿 → 等审核 → 推字幕。
+
+        `VTRANS_AUTO_FOLLOW=0` 时投完稿就返回，后续靠 `vtrans resume` 推进。
+        """
         video_id = fetch_mod.resolve_video_id(self.config, url)
         job = self.store.get(video_id) or self.store.create(video_id, url)
-        if job.state in (State.DONE, State.PUBLISHED):
+        if job.state == State.DONE:
+            return job
+        if job.state == State.PUBLISHED:
+            # 上次投稿后就退出了，接着盯审核，不重复投稿
+            if self.config.auto_follow and not dry_run:
+                return self._follow(job, wait=True)
             return job
         if job.state == State.FAILED:
             raise PipelineError(
@@ -68,14 +76,37 @@ class Pipeline:
         except Exception as exc:  # noqa: BLE001 - 记录后由调用方决定是否重试
             self.store.fail(video_id, f"{type(exc).__name__}: {exc}")
             raise
-        return self.store.get(video_id) or job
+        final = self.store.get(video_id) or job
+        # 投稿后继续盯：审核 → 推字幕 → 等字幕生效。全程同一进程内轮询，
+        # 不必靠人隔一段时间来敲一次 resume。
+        if (
+            self.config.auto_follow
+            and not dry_run
+            and final.state in (State.PUBLISHED, State.SUBTITLE_PUSHED)
+        ):
+            final = self._follow(final, wait=True)
+        return final
+
+    def _follow(self, job: Job, wait: bool = True) -> Job:
+        """审核 → 推中英双轨字幕 → 等字幕生效。
+
+        wait=False 只探一次（`vtrans resume` 的默认行为）。
+        """
+        job = self.store.get(job.video_id) or job
+        if job.state == State.PUBLISHED:
+            if not self._await_review(job, wait=wait):
+                return job
+            self._stage_push_subtitle(job)
+            job = self.store.get(job.video_id) or job
+        if job.state == State.SUBTITLE_PUSHED:
+            self._await_subtitle_tracks(job, wait=wait)
+            job = self.store.get(job.video_id) or job
+        return job
 
     def resume(self, video_id: str | None = None, wait: bool = False) -> list[Job]:
         """推进已投稿的任务：等审核 → 推中英双轨字幕 → 校验。
 
-        `_stage_*` 只改数据库、不改传入的 job 对象，所以每步之后必须重新
-        `store.get()` 再判断下一阶段，否则刚推完字幕就会被判定为「还是
-        published」而跳过校验（和 run() 曾经踩的是同一个坑）。
+        wait=True 时按 review_poll_seconds 持续复查到完成为止。
         """
         targets = (
             [self.store.get(video_id)]
@@ -91,19 +122,10 @@ class Pipeline:
             if job is None:
                 raise PipelineError(f"任务不存在：{video_id}")
             try:
-                job = self.store.get(job.video_id) or job
-                if job.state == State.PUBLISHED:
-                    if not self._await_review(job, wait=wait):
-                        results.append(job)
-                        continue
-                    self._stage_push_subtitle(job)
-                    job = self.store.get(job.video_id) or job
-                if job.state == State.SUBTITLE_PUSHED:
-                    self._stage_verify(job)
+                results.append(self._follow(job, wait=wait))
             except Exception as exc:  # noqa: BLE001
                 self.store.fail(job.video_id, f"{type(exc).__name__}: {exc}")
                 raise
-            results.append(self.store.get(job.video_id) or job)
         return results
 
     # ---------- 各阶段 ----------
@@ -211,22 +233,42 @@ class Pipeline:
         )
         print(f"  已投稿 {bvid}，等待审核通过后再推送字幕")
 
+    def _review_status(self, job: Job) -> tuple[bool, str]:
+        """(是否通过, 状态文案)。创作中心接口吃 412 时退回公开接口。
+
+        公开接口只给数值 state（0 = 开放浏览），够判断是否放行。
+        """
+        assert job.bvid, "任务缺少 bvid"
+        with BiliClient(self.config.cookie_path) as bili:
+            try:
+                state, desc = bili.review_state(job.bvid)
+            except BiliError:
+                data = bili.public_view(job.bvid)
+                state = data.get("state")
+                desc = f"公开接口 state={state}"
+        if state is None:
+            return False, desc
+        return state == STATE_PASSED, desc
+
     def _await_review(self, job: Job, wait: bool) -> bool:
         """检查审核状态。wait=True 时轮询到通过或超时。"""
-        assert job.bvid, "任务缺少 bvid"
         deadline = time.monotonic() + self.config.review_timeout_seconds
-        with BiliClient(self.config.cookie_path) as bili:
-            while True:
-                passed = bili.is_review_passed(job.bvid)
-                _, desc = bili.review_state(job.bvid)
-                if passed:
-                    print(f"  {job.bvid} 审核已通过（{desc}）")
-                    return True
-                if not wait or time.monotonic() > deadline:
-                    print(f"  {job.bvid} 审核未通过（{desc}），稍后再试")
-                    return False
-                print(f"  {job.bvid} 审核中（{desc}），{self.config.review_poll_seconds}s 后重试")
-                time.sleep(self.config.review_poll_seconds)
+        while True:
+            try:
+                passed, desc = self._review_status(job)
+            except Exception as exc:  # noqa: BLE001 - 风控/网络抖动不该判任务失败
+                passed, desc = False, f"查询失败：{type(exc).__name__}"
+            if passed:
+                print(f"  {job.bvid} 审核已通过（{desc}）")
+                return True
+            if not wait or time.monotonic() > deadline:
+                print(f"  {job.bvid} 审核未通过（{desc}），稍后再试")
+                return False
+            print(
+                f"  {job.bvid} 审核中（{desc}），"
+                f"{self.config.review_poll_seconds}s 后重试"
+            )
+            time.sleep(self.config.review_poll_seconds)
 
     def _stage_push_subtitle(self, job: Job) -> None:
         """推送中英双轨字幕，一次 preSave 绑定两条轨。"""
@@ -242,39 +284,96 @@ class Pipeline:
 
         with BiliClient(self.config.cookie_path) as bili:
             bili.check_login()
-            payload = bili.push_subtitles(job.bvid, tracks)
+            payload, aid, cid = bili.push_subtitles(job.bvid, tracks)
         self.store.advance(
             job.video_id,
             State.SUBTITLE_PUSHED,
             "已推送字幕轨：" + ", ".join(t["lan"] for t in payload),
+            aid=aid,
+            cid=cid,
         )
 
-    def _stage_verify(self, job: Job) -> None:
-        """校验字幕轨确实生效。
+    def _track_state(self, job: Job) -> tuple[set[str], set[str]]:
+        """稿件的中英字幕轨状态：(已注册, 已生效)。均为归一化后的语言码集合。
 
-        只看人工轨（lan 为 zh/en）。B 站会给中文视频自动挂 `ai-zh`，
-        它不代表我们推的字幕已通过审核——早期版本把它当成功，
-        结果字幕还在审就标成了 done。
+        四个坑都在这里踩过：
+        1. `ai-*` 是 B 站给中文视频自动挂的，跟我们推的无关，必须排除；
+        2. 语言码会被平台归一化，推 `zh` 可能回显成 `zh-CN`，按前缀比较；
+        3. `subtitle_url` 为空表示已注册但还在审核，不算生效；
+        4. `/x/player/v2` 各节点缓存不一致，连查两次结果可能一次有一条、一次空，
+           所以采几次取并集，别拿单次结果下结论。
         """
         assert job.bvid, "任务缺少 bvid"
-        with BiliClient(self.config.cookie_path) as bili:
-            _, cid = bili.archive_ids(job.bvid)
-            tracks = bili.list_subtitles(job.bvid, cid)
-        lans = sorted(
-            str(t.get("lan"))
-            for t in tracks
-            if not str(t.get("lan", "")).startswith("ai-")
-        )
-        if not lans:
-            # 字幕提交后要过平台审核，审核期间播放器查不到人工字幕轨。
-            # 这不代表推送失败——preSave 成功即已注册。保持 subtitle_pushed，
-            # 后续用 `vtrans resume` 复查即可，不抛异常。
+        registered: set[str] = set()
+        live: set[str] = set()
+
+        cid = job.cid
+        if cid is None:
+            with BiliClient(self.config.cookie_path) as bili:
+                # 优先公开接口：创作中心接口连续调用很容易吃 412 风控
+                try:
+                    data = bili.public_view(job.bvid)
+                    aid, cid = data.get("aid"), data.get("cid")
+                except BiliError:
+                    aid, cid = bili.archive_ids(job.bvid)
+            if aid is None or cid is None:
+                raise BiliError(f"稿件 {job.bvid} 缺少 aid/cid")
+            aid, cid = int(aid), int(cid)
+            self.store.set_ids(job.video_id, aid, cid)
+
+        for attempt in range(3):
+            with BiliClient(self.config.cookie_path) as bili:
+                tracks = bili.list_subtitles(job.bvid, cid)
+            for track in tracks:
+                lan = str(track.get("lan", ""))
+                if lan.startswith("ai-"):
+                    continue
+                if lan.startswith("zh"):
+                    lan = LAN_ZH
+                if lan not in (LAN_ZH, LAN_EN):
+                    continue
+                registered.add(lan)
+                if track.get("subtitle_url"):
+                    live.add(lan)
+            if live == {LAN_ZH, LAN_EN} or attempt == 2:
+                break
+            time.sleep(2)
+        return registered, live
+
+    def _await_subtitle_tracks(self, job: Job, wait: bool) -> bool:
+        """等中英两条人工字幕轨都生效。字幕另有一轮审核，可能比稿件审核更久。
+
+        只到一条不算完成：zh / en 是分别审的，只认全两条，
+        否则一条被驳回也会被当成成功。
+        """
+        expected = {LAN_ZH, LAN_EN}
+        deadline = time.monotonic() + self.config.review_timeout_seconds
+        while True:
+            registered, live = self._track_state(job)
+            if live >= expected:
+                order = ", ".join(sorted(live))
+                self.store.advance(job.video_id, State.DONE, f"字幕已生效：{order}")
+                print(f"  {job.bvid} 字幕已生效：{order}")
+                return True
+            if not wait or time.monotonic() > deadline:
+                print(
+                    f"  {job.bvid} 字幕尚未全部生效"
+                    f"（已注册 {', '.join(sorted(registered)) or '无'}；"
+                    f"已生效 {', '.join(sorted(live)) or '无'}）。"
+                    "稍后执行 `vtrans resume` 复查。"
+                )
+                return False
             print(
-                f"  {job.bvid} 暂未查到人工字幕轨：字幕已提交，平台审核中。"
-                "审核通过后重跑 `vtrans resume` 复查。"
+                f"  {job.bvid} 字幕审核中（已注册 "
+                f"{', '.join(sorted(registered)) or '无'}；已生效 "
+                f"{', '.join(sorted(live)) or '无'}），"
+                f"{self.config.review_poll_seconds}s 后复查"
             )
-            return
-        self.store.advance(job.video_id, State.DONE, f"字幕已生效：{', '.join(lans)}")
+            time.sleep(self.config.review_poll_seconds)
+
+    def _stage_verify(self, job: Job) -> None:
+        """校验字幕轨确实生效（单次探测，不做等待）。"""
+        self._await_subtitle_tracks(job, wait=False)
 
     # ---------- 辅助 ----------
 

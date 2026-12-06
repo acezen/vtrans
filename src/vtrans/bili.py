@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +104,26 @@ class BiliClient:
         data = payload.get("data")
         return data if isinstance(data, dict) else {}
 
+    def _get(self, url: str, params: dict[str, Any], what: str, retries: int = 3) -> dict:
+        """GET 并解包。412/429/5xx 是 B 站风控和网关抖动，退避重试。
+
+        轮询审核时几秒内连发多次请求很容易吃 412，不重试会直接把任务标成失败。
+        """
+        for attempt in range(retries):
+            response = self.client.get(url, params=params)
+            if response.status_code in (412, 429) or response.status_code >= 500:
+                if attempt == retries - 1:
+                    raise BiliError(
+                        f"{what}失败：HTTP {response.status_code}"
+                        f"（疑似风控，稍后重试）"
+                    )
+                # 412 是风控，短退避没用，等够再试
+                time.sleep(20 * (attempt + 1))
+                continue
+            response.raise_for_status()
+            return self._unwrap(response.json(), what)
+        raise BiliError(f"{what}失败：重试 {retries} 次仍未成功")
+
     # ---------- 登录态 ----------
 
     def check_login(self) -> dict[str, Any]:
@@ -120,11 +141,14 @@ class BiliClient:
 
     def archive_view(self, bvid: str) -> dict[str, Any]:
         """查询稿件详情，含 cid / aid 与审核状态。"""
-        response = self.client.get(
-            f"{MEMBER}/x/vupre/web/archive/view", params={"bvid": bvid}
-        )
-        response.raise_for_status()
-        return self._unwrap(response.json(), "查询稿件")
+        return self._get(f"{MEMBER}/x/vupre/web/archive/view", {"bvid": bvid}, "查询稿件")
+
+    def public_view(self, bvid: str) -> dict[str, Any]:
+        """公开稿件接口：aid / cid / state。
+
+        创作中心接口（archive/view）吃 412 风控时的退路——公开接口限制松得多。
+        """
+        return self._get(f"{API}/x/web-interface/view", {"bvid": bvid}, "查询稿件（公开）")
 
     def archive_ids(self, bvid: str) -> tuple[int, int]:
         """返回 (aid, cid)。多 P 稿件取第一个分 P。"""
@@ -208,15 +232,21 @@ class BiliClient:
             return
         self._unwrap(payload, "绑定字幕轨")
 
-    def push_subtitles(self, bvid: str, tracks: list[tuple[Path, str]]) -> list[dict[str, Any]]:
-        """上传并绑定多条字幕轨。tracks 为 [(srt 路径, 语言代码)]。"""
+    def push_subtitles(
+        self, bvid: str, tracks: list[tuple[Path, str]]
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """上传并绑定多条字幕轨。tracks 为 [(srt 路径, 语言代码)]。
+
+        顺带返回 (aid, cid)：调用方存进任务表，后续校验就不必再查稿件接口，
+        少一次请求也就少一次撞 412 的机会。
+        """
         aid, cid = self.archive_ids(bvid)
         payload = []
         for srt_path, lan in tracks:
             url = self.upload_subtitle_file(srt_path)
             payload.append({"url": url, "lan": lan, "subtitle_id": 0})
         self.presave_subtitles(aid, cid, payload)
-        return payload
+        return payload, aid, cid
 
     def list_subtitles(self, bvid: str, cid: int) -> list[dict[str, Any]]:
         """查询播放器实际可见的字幕轨，用于校验是否生效。
@@ -224,11 +254,7 @@ class BiliClient:
         注意：必须用不带 wbi 的 `/x/player/v2`。实测 `/x/player/wbi/v2` 在未做
         WBI 签名时 `subtitles` 恒为空数组，会把"已提交待审核"误判成"未生效"。
         """
-        response = self.client.get(
-            f"{API}/x/player/v2", params={"bvid": bvid, "cid": cid}
-        )
-        response.raise_for_status()
-        data = self._unwrap(response.json(), "查询字幕轨")
+        data = self._get(f"{API}/x/player/v2", {"bvid": bvid, "cid": cid}, "查询字幕轨")
         subtitle = data.get("subtitle") or {}
         tracks = subtitle.get("subtitles")
         return tracks if isinstance(tracks, list) else []

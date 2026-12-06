@@ -37,7 +37,7 @@ def run(
         None, "--profile", help="领域档案 JSON，默认用内置攀岩档案"
     ),
 ) -> None:
-    """下载 → 规整字幕 → 翻译 → 投稿。字幕推送需等审核，见 resume。"""
+    """下载 → 规整字幕 → 翻译 → 投稿 → 盯审核推字幕（可用 VTRANS_AUTO_FOLLOW=0 关掉）。"""
     pipeline = Pipeline(_config(home), _profile(profile))
     try:
         job = pipeline.run(url, dry_run=dry_run)
@@ -45,7 +45,9 @@ def run(
         if job.bvid:
             typer.echo(f"稿件：https://www.bilibili.com/video/{job.bvid}")
         if job.state == State.PUBLISHED:
-            typer.echo("下一步：审核通过后执行 `vtrans resume` 推送中英双轨字幕")
+            typer.echo("审核未通过，稍后执行 `vtrans resume --wait` 继续推送字幕")
+        elif job.state == State.SUBTITLE_PUSHED:
+            typer.echo("字幕已提交、平台审核中，稍后执行 `vtrans resume` 复查")
     finally:
         pipeline.close()
 

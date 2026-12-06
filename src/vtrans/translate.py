@@ -147,6 +147,25 @@ def _is_transient(response: httpx.Response) -> bool:
     return response.status_code == 404 and "ModelNotOpen" in response.text
 
 
+# 程序会自动追加的尾部信息。模型常常自己抢先写一遍，而且会照抄原简介里
+# 指向「相关视频」的链接（实测把上一集的 URL 当成本集原视频链接），
+# 所以这里把它们剥掉，统一由 compose_desc 用真实数据补齐。
+_TAIL_PATTERNS = (
+    "原视频：",
+    "原视频链接：",
+    "原视频地址：",
+    "频道：",
+    "频道名：",
+    "转载声明",
+    "本视频为转载",
+)
+
+
+def _strip_appended_tail(text: str) -> str:
+    lines = [line for line in text.splitlines() if not line.startswith(_TAIL_PATTERNS)]
+    return "\n".join(lines).strip()
+
+
 class Translator:
     def __init__(self, config: Config, profile: DomainProfile | None = None) -> None:
         config.require_llm()
@@ -418,6 +437,7 @@ class Translator:
             body = raw.strip().strip("{}").strip()
         if not body:
             body = raw_desc[:500]
+        body = _strip_appended_tail(body)
 
         tail = f"\n\n原视频：{source_url}"
         if channel:

@@ -132,6 +132,14 @@ class Store:
         )
         self.conn.commit()
 
+    def set_ids(self, video_id: str, aid: int, cid: int) -> None:
+        """只记 aid/cid，不动状态、不写事件。用于缓存稿件的分 P 信息。"""
+        self.conn.execute(
+            "UPDATE jobs SET aid=?, cid=?, updated_at=? WHERE video_id=?",
+            (aid, cid, _now(), video_id),
+        )
+        self.conn.commit()
+
     def fail(self, video_id: str, error: str) -> None:
         now = _now()
         self.conn.execute(

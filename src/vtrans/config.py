@@ -133,8 +133,18 @@ class Config:
     tid: int = 171
     copyright: int = 2  # 1=自制 2=转载
     tags: str = "搬运,翻译"
-    review_poll_seconds: int = 300
-    review_timeout_seconds: int = 24 * 3600
+
+    # 投稿后是否在同一个进程里继续盯审核、推字幕、等字幕生效。
+    # 关掉则 run() 到投稿为止，之后靠 `vtrans resume` 手动推进。
+    auto_follow: bool = field(
+        default_factory=lambda: _env("VTRANS_AUTO_FOLLOW", "1") not in ("0", "false", "no")
+    )
+    review_poll_seconds: int = field(
+        default_factory=lambda: int(_env("VTRANS_REVIEW_POLL", "300"))
+    )  # 默认 5 分钟复查一次
+    review_timeout_seconds: int = field(
+        default_factory=lambda: int(_env("VTRANS_REVIEW_TIMEOUT", "86400"))
+    )
 
     def __post_init__(self) -> None:
         self.home = self.home.resolve()
