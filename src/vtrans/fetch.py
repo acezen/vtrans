@@ -40,7 +40,13 @@ _VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
 def resolve_video_id(config: Config, url: str) -> str:
-    """先用 yt-dlp 拿真实 video_id，作为任务主键。"""
+    """先用 yt-dlp 拿真实 video_id，作为任务主键。
+
+    直接传 11 位 video_id 时跳过 yt-dlp：断网、代理坏掉时仍能续跑
+    已完成下载的任务，不必为一个已知的 ID 去请求 YouTube。
+    """
+    if _VIDEO_ID.match(url.strip()):
+        return url.strip()
     result = subprocess.run(
         [config.yt_dlp, "--skip-download", "--print", "%(id)s", url],
         capture_output=True,

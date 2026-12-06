@@ -22,6 +22,9 @@ from .subtitle import Cue, wrap_zh
 # 这些状态码值得重试：限流、网关、服务端临时故障
 RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
 
+# 批量小于该值时，解析失败不再二分，直接报错（免得退化成逐条翻译拖垮速度）
+MIN_SPLIT_SIZE = 4
+
 SYSTEM_PROMPT = """你是专业的字幕翻译，负责把英文字幕翻译成简体中文。
 
 # 硬性约束（违反会导致字幕错位，必须严格遵守）
@@ -30,6 +33,7 @@ SYSTEM_PROMPT = """你是专业的字幕翻译，负责把英文字幕翻译成�
 3. 每条都必须有非空译文，即使原文只有语气词也要给出对应中文。
 4. 只输出翻译后的 text，不要解释、不要加任何额外内容。
 5. 不要把一条拆成两条，也不要把两条合并成一条——条数必须对得上。
+6. 每条译文控制在原文长度的 1.5 倍以内，不要扩写、不要补充原文没有的信息。
 
 # 翻译要求
 {domain_context}
@@ -49,15 +53,22 @@ class TranslationError(RuntimeError):
 class BatchOverflow(TranslationError):
     """这一批无法在模型限制内完成，应拆小重试。
 
-    三种触发场景，重试同样大小永远不会成功：
-    1. 请求超出单请求输出上限（Groq: "Request too large ... reduce max_tokens"）
-    2. 输出被 max_tokens 截断，导致 JSON 不完整（"json_validate_failed"）
-    3. 上下文长度超限
+    两种触发场景，重试同样大小永远不会成功：
+    1. 输出被 max_tokens 截断，JSON 不完整（"json_validate_failed"）
+    2. 输入超出上下文窗口（"maximum context length"）
     """
 
 
-# 兼容旧名
-RequestTooLarge = BatchOverflow
+class PartialBatch(TranslationError):
+    """模型给出的 JSON 不完整（被截断/格式错），但已捞回一部分可用译文。
+
+    截断时重译整批会浪费已生成的 token，只补译缺失条目更划算。
+    """
+
+    def __init__(self, done: dict[int, str], missing: list[int]) -> None:
+        super().__init__(f"输出不完整：已有 {len(done)} 条，缺 {len(missing)} 条")
+        self.done = done
+        self.missing = missing
 
 
 def _needs_split(response: httpx.Response) -> bool:
@@ -69,7 +80,6 @@ def _needs_split(response: httpx.Response) -> bool:
         marker in body
         for marker in (
             "too large",
-            "reduce max_tokens",
             "maximum context",
             "context_length",
             # 输出被截断导致 JSON 不完整
@@ -79,20 +89,62 @@ def _needs_split(response: httpx.Response) -> bool:
     )
 
 
-def _extract_json(text: str) -> dict:
-    """从模型输出里取出 JSON，容忍代码块包裹和前后杂字。"""
+def _strip_fence(text: str) -> str:
     text = text.strip()
     fence = re.search(r"```(?:json)?\s*(.+?)```", text, re.S)
-    if fence:
-        text = fence.group(1).strip()
+    return fence.group(1).strip() if fence else text
+
+
+# 用于从截断的 JSON 里捞回完整条目。只匹配结构完整的对象，
+# 最后那个被切断的（"id":7,"text":"半句）会自然被排除。
+_ITEM_RE = re.compile(r'\{\s*"id"\s*:\s*(\d+)\s*,\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}')
+
+
+def _salvage_items(text: str) -> dict[int, str]:
+    """从残缺输出里提取所有完整的 {id, text} 条目。"""
+    found: dict[int, str] = {}
+    for match in _ITEM_RE.finditer(text):
+        raw = match.group(2)
+        try:
+            value = json.loads(f'"{raw}"')
+        except json.JSONDecodeError:
+            continue
+        value = value.strip()
+        if value:
+            found[int(match.group(1))] = value
+    return found
+
+
+def _extract_json(text: str) -> dict:
+    """从模型输出里取出 JSON，容忍代码块包裹和前后杂字。
+
+    完整时正常解析；被 max_tokens 截断时退化为「捞出所有完整条目」，
+    由调用方决定补译缺失部分。
+    """
+    text = _strip_fence(text)
     start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1:
+    if start == -1:
         raise TranslationError(f"模型输出里找不到 JSON：{text[:200]}")
-    try:
-        return json.loads(text[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise TranslationError(f"JSON 解析失败：{exc}") from exc
+    end = text.rfind("}")
+    if end > start:
+        try:
+            return json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            pass
+    salvaged = _salvage_items(text)
+    if salvaged:
+        return {"items": [{"id": i, "text": t} for i, t in sorted(salvaged.items())]}
+    raise TranslationError(f"JSON 解析失败：{text[:200]}")
+
+
+def _is_transient(response: httpx.Response) -> bool:
+    """404 ModelNotOpen 也要重试。
+
+    实测火山方舟在模型刚开通时会随机对部分后端节点返回 404 ModelNotOpen
+    （10 次里 2 次），同一 key 同一请求隔秒重发就成功——是节点未同步，
+    不是配置错误，直接失败会白白断掉整条流水线。
+    """
+    return response.status_code == 404 and "ModelNotOpen" in response.text
 
 
 class Translator:
@@ -115,33 +167,35 @@ class Translator:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def _chat(self, system: str, user: str, *, temperature: float = 0.2) -> str:
-        """调模型。遇到限流（429）或服务端错误时退避重试。
+    def _payload(self, system: str, user: str, temperature: float) -> dict:
+        payload = {
+            "model": self.config.llm_model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+            # 必须显式设上限：不设时服务端会按上下文窗口估算"预期输出"，
+            # 这个估算值常常超过账户的 OTPM 配额，直接报 Request too large。
+            "max_tokens": self.config.llm_max_output_tokens,
+        }
+        if self.config.llm_thinking:
+            payload["thinking"] = {"type": self.config.llm_thinking}
+        return payload
 
-        TPM 额度可能很小（实测 Groq 某模型只有 8000 tokens/分钟），
-        连续分批必然撞 429，所以必须在这里扛住，而不是让整条流水线失败。
-        """
+    def _chat(self, system: str, user: str, *, temperature: float = 0.2) -> str:
+        """调模型。遇到网关/服务端临时故障时退避重试。"""
         last_error: Exception | None = None
         for attempt in range(self.config.llm_max_retries):
             response = self.client.post(
                 "/chat/completions",
                 headers={"Authorization": f"Bearer {self.config.llm_key}"},
-                json={
-                    "model": self.config.llm_model,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user},
-                    ],
-                    "temperature": temperature,
-                    "response_format": {"type": "json_object"},
-                    # 必须显式设上限：不设时服务端会按上下文窗口估算"预期输出"，
-                    # 这个估算值常常超过账户的 OTPM 配额，直接报 Request too large。
-                    "max_tokens": self.config.llm_max_output_tokens,
-                },
+                json=self._payload(system, user, temperature),
             )
             if _needs_split(response):
                 raise BatchOverflow(response.text[:300])
-            if response.status_code in RETRYABLE_STATUS:
+            if response.status_code in RETRYABLE_STATUS or _is_transient(response):
                 last_error = TranslationError(
                     f"HTTP {response.status_code}：{response.text[:200]}"
                 )
@@ -165,43 +219,20 @@ class Translator:
         )
 
     def _backoff(self, response: httpx.Response, attempt: int) -> None:
-        """按服务端给出的等待时间退避，取不到就用指数退避。
-
-        优先级：响应体里的 "try again in 38.4s" > Retry-After 头 >
-        限流重置头 > 指数退避。实测 Groq 只在响应体里给精确秒数，
-        忽略它会导致退避不够、反复撞限。
-        """
+        """退避：优先按服务端给的 Retry-After，否则指数退避。"""
         wait: float | None = None
 
-        # 1) 响应体："Please try again in 38.4s"
-        match = re.search(r"try again in ([\d.]+)\s*s", response.text, re.I)
-        if match:
-            wait = float(match.group(1))
+        retry_after = response.headers.get("retry-after")
+        if retry_after:
+            try:
+                wait = float(retry_after)
+            except ValueError:
+                wait = None
 
-        # 2) Retry-After 头
         if wait is None:
-            retry_after = response.headers.get("retry-after")
-            if retry_after:
-                try:
-                    wait = float(retry_after)
-                except ValueError:
-                    wait = None
+            wait = min(2**attempt * 2, 30)
 
-        # 3) 限流重置头，如 x-ratelimit-reset-tokens: 32.129s
-        if wait is None:
-            reset = response.headers.get("x-ratelimit-reset-tokens")
-            if reset:
-                match = re.match(r"([\d.]+)s", reset.strip())
-                if match:
-                    wait = float(match.group(1))
-
-        # 4) 指数退避
-        if wait is None:
-            wait = min(2 ** attempt * 5, 60)
-
-        # 加一点余量，避免刚好卡在窗口边界上再次撞限
-        wait = min(wait + 1.5, 120.0)
-        print(f"    限流/错误，等待 {wait:.0f}s 后重试（第 {attempt + 2} 次）", flush=True)
+        print(f"    请求失败，等待 {wait:.0f}s 后重试（第 {attempt + 2} 次）", flush=True)
         time.sleep(wait)
 
     # ---------- 提示词组装 ----------
@@ -221,13 +252,21 @@ class Translator:
         return "\n".join(parts)
 
     def _translate_batch(self, batch: list[Cue], title: str, context: list[Cue]) -> list[str]:
-        """翻译一批；若超出模型上限则对半拆开重试。
+        """翻译一批；超出模型上限或输出始终不完整时，缩小批量重试。
 
         不同服务商的单请求输出上限差异很大（有的 OTPM 只有 1000），
         与其猜一个安全批量，不如撞到上限就自动二分，这样换模型不用改配置。
         """
         try:
             return self._translate_batch_once(batch, title, context)
+        except PartialBatch as exc:
+            # 已拿到部分译文，只补译缺失的，不重译整批
+            print(f"    输出不完整，补译缺失的 {len(exc.missing)} 条", flush=True)
+            missing_cues = [batch[i] for i in exc.missing]
+            extra = self._translate_batch(missing_cues, title, context)
+            for idx, text in zip(exc.missing, extra, strict=True):
+                exc.done[idx] = text
+            return [exc.done[i] for i in range(len(batch))]
         except BatchOverflow as exc:
             if len(batch) <= 1:
                 raise TranslationError(
@@ -236,6 +275,19 @@ class Translator:
             mid = len(batch) // 2
             print(
                 f"    批量超出模型限制，拆成 {mid}+{len(batch) - mid} 两批重试",
+                flush=True,
+            )
+            left = self._translate_batch(batch[:mid], title, context)
+            right = self._translate_batch(batch[mid:], title, context + batch[:mid])
+            return left + right
+        except TranslationError:
+            # 输出反复无法解析（格式崩坏、行数对不上）。同尺寸再试也是白费，
+            # 批量够大就减半，小批量才真正失败。
+            if len(batch) <= MIN_SPLIT_SIZE:
+                raise
+            mid = len(batch) // 2
+            print(
+                f"    输出无法解析，拆成 {mid}+{len(batch) - mid} 两批重试",
                 flush=True,
             )
             left = self._translate_batch(batch[:mid], title, context)
@@ -261,24 +313,30 @@ class Translator:
 
         last_error: Exception | None = None
         for attempt in range(3):
+            raw = self._chat(system, user)
             try:
-                raw = self._chat(system, user)
                 items = _extract_json(raw).get("items")
-                if not isinstance(items, list):
-                    raise TranslationError("返回缺少 items 数组")
-                if len(items) != len(batch):
-                    raise TranslationError(
-                        f"行数不匹配：输入 {len(batch)} 条，返回 {len(items)} 条"
-                    )
-                by_id = {int(item["id"]): str(item["text"]).strip() for item in items}
-                result = [by_id[i] for i in range(len(batch))]
-                if any(not t for t in result):
-                    raise TranslationError("存在空译文")
-                return result
-            except (TranslationError, KeyError, TypeError, ValueError) as exc:
+            except TranslationError as exc:
                 last_error = exc
-                if attempt == 2:
-                    break
+                continue
+            by_id: dict[int, str] = {}
+            if isinstance(items, list):
+                for item in items:
+                    try:
+                        idx = int(item["id"])
+                        text = str(item["text"]).strip()
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if 0 <= idx < len(batch) and text:
+                        by_id[idx] = text
+            if len(by_id) == len(batch):
+                return [by_id[i] for i in range(len(batch))]
+            if by_id:
+                # 部分成功，交给上层补译，不再消耗整批重试
+                raise PartialBatch(by_id, [i for i in range(len(batch)) if i not in by_id])
+            last_error = TranslationError(
+                f"输出无法解析或条目全空（输入 {len(batch)} 条）"
+            )
         raise TranslationError(f"批次翻译失败（已重试 3 次）：{last_error}")
 
     # ---------- 字幕 ----------
@@ -287,7 +345,6 @@ class Translator:
         """翻译全部 cue，返回中文 cue（时间轴原样复制）。"""
         size = self.config.batch_size
         ctx = self.config.context_size
-        delay = self.config.llm_batch_delay
         translated: list[Cue] = []
         total = (len(cues) + size - 1) // size
 
@@ -298,9 +355,6 @@ class Translator:
             texts = self._translate_batch(batch, title, context)
             for cue, text in zip(batch, texts, strict=True):
                 translated.append(Cue(cue.start, cue.end, wrap_zh(text)))
-            # 主动放缓，避免撞 TPM 限流。最后一批之后不必等。
-            if delay > 0 and index < total:
-                time.sleep(delay)
         return translated
 
     # ---------- 标题与简介 ----------

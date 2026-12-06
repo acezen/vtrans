@@ -106,23 +106,27 @@ class Config:
     llm_key: str = field(default_factory=lambda: _env("VTRANS_LLM_KEY", ""))
     llm_model: str = field(default_factory=lambda: _env("VTRANS_LLM_MODEL", ""))
 
-    batch_size: int = field(default_factory=lambda: int(_env("VTRANS_BATCH_SIZE", "12")))
+    # 每批 cue 数。批量越大请求数越少，但单次输出也更长、更易被截断。
+    # 50 条 ≈ 2400 输出 token，在主流模型的输出上限内还有充足余量。
+    batch_size: int = field(default_factory=lambda: int(_env("VTRANS_BATCH_SIZE", "50")))
     context_size: int = 3
 
-    # 单请求输出上限。**必须显式设置**：不设时服务端按上下文窗口估算预期输出，
-    # 该估算值常超出账户配额，直接报 Request too large（OTPM 超限）。
-    llm_max_output_tokens: int = field(
-        default_factory=lambda: int(_env("VTRANS_MAX_OUTPUT_TOKENS", "700"))
+    # 思考链开关。reasoning 模型的 reasoning_tokens 与正文共享 max_tokens，
+    # 开着时很容易把额度全烧在思考上、正文返回空（实测同一请求 39 思考 token / 0 正文）。
+    # 字幕翻译不需要推理，默认关闭。服务商不支持该参数时设为空字符串即可。
+    llm_thinking: str = field(
+        default_factory=lambda: _env("VTRANS_LLM_THINKING", "disabled")
     )
 
-    # 限流参数。实测 Groq 该账号 OTPM 仅 1000（每分钟输出 token 上限）、
-    # TPM 8000，批间不间隔必撞 429。额度大时可调小 BATCH_DELAY 或设 0，
-    # 并把 BATCH_SIZE 调大。撞到单请求上限时程序会自动拆批。
-    llm_batch_delay: float = field(
-        default_factory=lambda: float(_env("VTRANS_BATCH_DELAY", "20"))
+    # 单请求输出上限。仍要显式设置：不设时服务端按上下文窗口估算预期输出，
+    # 估算值可能顶到账户配额而直接报错。给足余量，避免输出被截断后反复补译。
+    llm_max_output_tokens: int = field(
+        default_factory=lambda: int(_env("VTRANS_MAX_OUTPUT_TOKENS", "8000"))
     )
+
+    # 服务端临时故障时的重试次数（429/5xx/连接抖动）。
     llm_max_retries: int = field(
-        default_factory=lambda: int(_env("VTRANS_LLM_RETRIES", "6"))
+        default_factory=lambda: int(_env("VTRANS_LLM_RETRIES", "4"))
     )
 
     # 投稿参数
