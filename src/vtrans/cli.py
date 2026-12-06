@@ -45,9 +45,7 @@ def run(
         if job.bvid:
             typer.echo(f"稿件：https://www.bilibili.com/video/{job.bvid}")
         if job.state == State.PUBLISHED:
-            typer.echo("审核未通过，稍后执行 `vtrans resume --wait` 继续推送字幕")
-        elif job.state == State.SUBTITLE_PUSHED:
-            typer.echo("字幕已提交、平台审核中，稍后执行 `vtrans resume` 复查")
+            typer.echo("稿件审核未通过，稍后执行 `vtrans resume --wait` 继续推送字幕")
     finally:
         pipeline.close()
 
@@ -58,7 +56,7 @@ def resume(
     home: Path = typer.Option(None, help="工作目录"),
     wait: bool = typer.Option(False, "--wait", help="轮询等待审核通过，而不是只检查一次"),
 ) -> None:
-    """等审核通过后推送中英双轨字幕并校验。"""
+    """等审核通过后推送中英双轨字幕；推送完成即结束。"""
     pipeline = Pipeline(_config(home))
     try:
         for job in pipeline.resume(video_id, wait=wait):

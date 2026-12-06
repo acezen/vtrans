@@ -82,24 +82,27 @@ class Pipeline:
         if (
             self.config.auto_follow
             and not dry_run
-            and final.state in (State.PUBLISHED, State.SUBTITLE_PUSHED)
+            and final.state == State.PUBLISHED
         ):
             final = self._follow(final, wait=True)
         return final
 
     def _follow(self, job: Job, wait: bool = True) -> Job:
-        """审核 → 推中英双轨字幕 → 等字幕生效。
+        """等稿件审核通过 → 推中英双轨字幕 → 结束。
 
-        wait=False 只探一次（`vtrans resume` 的默认行为）。
+        字幕推完即收工：平台侧字幕还要自己过一道审，各节点生效时间也不一致，
+        在这里守着复查意义不大，反而拖住进程。
+        wait=False 只探一次审核状态（`vtrans resume` 的默认行为）。
         """
         job = self.store.get(job.video_id) or job
+        if job.state == State.SUBTITLE_PUSHED:
+            # 老数据里可能停在「字幕已推、待复查」，复查这一步已取消，直接收尾
+            self.store.advance(job.video_id, State.DONE, "字幕已推送")
+            job = self.store.get(job.video_id) or job
         if job.state == State.PUBLISHED:
             if not self._await_review(job, wait=wait):
                 return job
             self._stage_push_subtitle(job)
-            job = self.store.get(job.video_id) or job
-        if job.state == State.SUBTITLE_PUSHED:
-            self._await_subtitle_tracks(job, wait=wait)
             job = self.store.get(job.video_id) or job
         return job
 
@@ -287,93 +290,11 @@ class Pipeline:
             payload, aid, cid = bili.push_subtitles(job.bvid, tracks)
         self.store.advance(
             job.video_id,
-            State.SUBTITLE_PUSHED,
+            State.DONE,
             "已推送字幕轨：" + ", ".join(t["lan"] for t in payload),
             aid=aid,
             cid=cid,
         )
-
-    def _track_state(self, job: Job) -> tuple[set[str], set[str]]:
-        """稿件的中英字幕轨状态：(已注册, 已生效)。均为归一化后的语言码集合。
-
-        四个坑都在这里踩过：
-        1. `ai-*` 是 B 站给中文视频自动挂的，跟我们推的无关，必须排除；
-        2. 语言码会被平台归一化，推 `zh` 可能回显成 `zh-CN`，按前缀比较；
-        3. `subtitle_url` 为空表示已注册但还在审核，不算生效；
-        4. `/x/player/v2` 各节点缓存不一致，连查两次结果可能一次有一条、一次空，
-           所以采几次取并集，别拿单次结果下结论。
-        """
-        assert job.bvid, "任务缺少 bvid"
-        registered: set[str] = set()
-        live: set[str] = set()
-
-        cid = job.cid
-        if cid is None:
-            with BiliClient(self.config.cookie_path) as bili:
-                # 优先公开接口：创作中心接口连续调用很容易吃 412 风控
-                try:
-                    data = bili.public_view(job.bvid)
-                    aid, cid = data.get("aid"), data.get("cid")
-                except BiliError:
-                    aid, cid = bili.archive_ids(job.bvid)
-            if aid is None or cid is None:
-                raise BiliError(f"稿件 {job.bvid} 缺少 aid/cid")
-            aid, cid = int(aid), int(cid)
-            self.store.set_ids(job.video_id, aid, cid)
-
-        for attempt in range(3):
-            with BiliClient(self.config.cookie_path) as bili:
-                tracks = bili.list_subtitles(job.bvid, cid)
-            for track in tracks:
-                lan = str(track.get("lan", ""))
-                if lan.startswith("ai-"):
-                    continue
-                if lan.startswith("zh"):
-                    lan = LAN_ZH
-                if lan not in (LAN_ZH, LAN_EN):
-                    continue
-                registered.add(lan)
-                if track.get("subtitle_url"):
-                    live.add(lan)
-            if live == {LAN_ZH, LAN_EN} or attempt == 2:
-                break
-            time.sleep(2)
-        return registered, live
-
-    def _await_subtitle_tracks(self, job: Job, wait: bool) -> bool:
-        """等中英两条人工字幕轨都生效。字幕另有一轮审核，可能比稿件审核更久。
-
-        只到一条不算完成：zh / en 是分别审的，只认全两条，
-        否则一条被驳回也会被当成成功。
-        """
-        expected = {LAN_ZH, LAN_EN}
-        deadline = time.monotonic() + self.config.review_timeout_seconds
-        while True:
-            registered, live = self._track_state(job)
-            if live >= expected:
-                order = ", ".join(sorted(live))
-                self.store.advance(job.video_id, State.DONE, f"字幕已生效：{order}")
-                print(f"  {job.bvid} 字幕已生效：{order}")
-                return True
-            if not wait or time.monotonic() > deadline:
-                print(
-                    f"  {job.bvid} 字幕尚未全部生效"
-                    f"（已注册 {', '.join(sorted(registered)) or '无'}；"
-                    f"已生效 {', '.join(sorted(live)) or '无'}）。"
-                    "稍后执行 `vtrans resume` 复查。"
-                )
-                return False
-            print(
-                f"  {job.bvid} 字幕审核中（已注册 "
-                f"{', '.join(sorted(registered)) or '无'}；已生效 "
-                f"{', '.join(sorted(live)) or '无'}），"
-                f"{self.config.review_poll_seconds}s 后复查"
-            )
-            time.sleep(self.config.review_poll_seconds)
-
-    def _stage_verify(self, job: Job) -> None:
-        """校验字幕轨确实生效（单次探测，不做等待）。"""
-        self._await_subtitle_tracks(job, wait=False)
 
     # ---------- 辅助 ----------
 
