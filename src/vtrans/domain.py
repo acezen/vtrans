@@ -159,12 +159,18 @@ CLIMBING = DomainProfile(
         "  条目1: \"so what i found really useful\"（后面还有话）\n"
         "  条目2: \"was breaking it into smaller\"（接上一条）\n"
         "  条目3: \"more manageable pieces.\"（句子才结束）\n"
-        "  → 三条各自译成半句会完全读不通；应按语义分配译文，让相邻条目连读通顺。"
+        "  → 三条各自译成半句会完全读不通；应按语义分配译文，让相邻条目连读通顺。\n"
+        "**允许在相邻条目之间重新分配译文**，只要总条数不变、顺序不变。"
+        "尤其要避免产出「这个」「你」「问题」这种只剩一两个字的孤儿条目——"
+        "遇到源文只是 the next part of this 这类连接片段时，"
+        "把它并入前一条或后一条的译文里。"
     ),
     asr_corrections={
         "error": "Ella",
         "frankenauer": "Frankenjura",
         "franconia": "Frankenjura",
+        "root red point": "route red point",
+        "on-site": "onsight",
     },
     glossary={
         "red pointing": "红点攀登",
@@ -184,6 +190,15 @@ CLIMBING = DomainProfile(
         "hold": "支点",
         "send": "完攀",
         "crux": "难点",
+        "beta": "动作",
+        "micro beta": "细节动作",
+        "bolt": "挂片",
+        "link": "连攀",
+        "sequence": "动作序列",
+        "power endurance": "力量耐力",
+        "rest": "休息点",
+        "grade": "难度",
+        "skin": "皮肤（指手指皮肤）",
         "hangboard": "指力板",
         "campus board": "Campus 板",
         "peak phase": "巅峰期",
@@ -192,8 +207,12 @@ CLIMBING = DomainProfile(
     },
     keep_original=[
         "Ella",
+        "Tom",
+        "Tommy",
+        "Pete",
         "Ask Lattice",
         "Lattice Training",
+        "YouTube",
         "session",
         "onsight",
         "flash",
@@ -209,10 +228,25 @@ CLIMBING = DomainProfile(
     ],
     style_notes=[
         "口语化表达按中文习惯意译，不要逐词直译",
+        # 标点：人工精翻版几乎不用标点，靠空格断句；模型默认爱加逗号，
+        # 实测 81% 的条目带标点，和同频道已发布的那期观感完全对不上。
+        "**不要用中文标点**：译文内部的停顿用空格代替逗号、顿号，句末一律不加标点",
+        # 填充词：um/uh 照译成「呃/嗯」实测出现 18 次，人工版只留 2 次。
+        "源文里的 um / uh / er / you know / i mean 这类口语填充词**直接省略**，不要译成「呃」「嗯」「啊」；"
+        "若整条原文只有填充词（如 \"um yeah and\"），译成一个「对」即可，不要叠成「嗯 对」",
+        # 英文残留：只有术语表和保留词表里的词才留英文。
+        "只有术语表和上面「保留原文」列表里的词才保留英文，"
+        "literally、actually、basically 这类普通副词连词必须译成中文",
+        # 术语一致性：session 已被要求保留原文，但模型仍会写出「六到八次session」。
+        "同一个词在整条视频里必须用同一种写法：session 就一直写 session，"
+        "不要写成「N 次 session」「N 个 session」这类中英混搭",
+        # 中英间距：人工版 59 处全部带空格，模型版有 9 处紧贴。
+        "中文与英文单词、数字之间加一个空格，例如「我和 Ella」「爬 8b」",
         "难度等级（8a/8c/9a、V10 等）保留原文，不要换算成中文描述",
-        "教练和嘉宾的人名保留英文原文",
+        "教练和嘉宾的人名保留英文原文，且**首字母大写**（写 Pete、Tommy，不要写 pete、tommy）",
         "训练建议要具体可执行，不要泛化成空话",
         "语气自然，像同好之间聊天，不要翻译腔",
+        "译文尽量精简：能省的字就省，不要为了凑完整句而加字",
     ],
     title_prefix="【中英双字幕】",
     title_max_chars=80,

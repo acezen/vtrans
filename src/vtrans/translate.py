@@ -270,20 +270,22 @@ class Translator:
             parts.append(f"\n# 风格要求\n{style}")
         return "\n".join(parts)
 
-    def _translate_batch(self, batch: list[Cue], title: str, context: list[Cue]) -> list[str]:
+    def _translate_batch(
+        self, batch: list[Cue], title: str, context: list[Cue], extra: str = ""
+    ) -> list[str]:
         """翻译一批；超出模型上限或输出始终不完整时，缩小批量重试。
 
         不同服务商的单请求输出上限差异很大（有的 OTPM 只有 1000），
         与其猜一个安全批量，不如撞到上限就自动二分，这样换模型不用改配置。
         """
         try:
-            return self._translate_batch_once(batch, title, context)
+            return self._translate_batch_once(batch, title, context, extra)
         except PartialBatch as exc:
             # 已拿到部分译文，只补译缺失的，不重译整批
             print(f"    输出不完整，补译缺失的 {len(exc.missing)} 条", flush=True)
             missing_cues = [batch[i] for i in exc.missing]
-            extra = self._translate_batch(missing_cues, title, context)
-            for idx, text in zip(exc.missing, extra, strict=True):
+            filled = self._translate_batch(missing_cues, title, context, extra)
+            for idx, text in zip(exc.missing, filled, strict=True):
                 exc.done[idx] = text
             return [exc.done[i] for i in range(len(batch))]
         except BatchOverflow as exc:
@@ -296,8 +298,8 @@ class Translator:
                 f"    批量超出模型限制，拆成 {mid}+{len(batch) - mid} 两批重试",
                 flush=True,
             )
-            left = self._translate_batch(batch[:mid], title, context)
-            right = self._translate_batch(batch[mid:], title, context + batch[:mid])
+            left = self._translate_batch(batch[:mid], title, context, extra)
+            right = self._translate_batch(batch[mid:], title, context + batch[:mid], extra)
             return left + right
         except TranslationError:
             # 输出反复无法解析（格式崩坏、行数对不上）。同尺寸再试也是白费，
@@ -309,12 +311,12 @@ class Translator:
                 f"    输出无法解析，拆成 {mid}+{len(batch) - mid} 两批重试",
                 flush=True,
             )
-            left = self._translate_batch(batch[:mid], title, context)
-            right = self._translate_batch(batch[mid:], title, context + batch[:mid])
+            left = self._translate_batch(batch[:mid], title, context, extra)
+            right = self._translate_batch(batch[mid:], title, context + batch[:mid], extra)
             return left + right
 
     def _translate_batch_once(
-        self, batch: list[Cue], title: str, context: list[Cue]
+        self, batch: list[Cue], title: str, context: list[Cue], extra: str = ""
     ) -> list[str]:
         payload = [{"id": i, "text": cue.text} for i, cue in enumerate(batch)]
         context_text = ""
@@ -329,6 +331,8 @@ class Translator:
             payload=json.dumps(payload, ensure_ascii=False),
         )
         system = SYSTEM_PROMPT.format(domain_context=self._domain_context())
+        if extra:
+            system = f"{system}\n\n{extra}"
 
         last_error: Exception | None = None
         for attempt in range(3):
@@ -360,6 +364,29 @@ class Translator:
 
     # ---------- 字幕 ----------
 
+    def _allowed_english(self) -> set[str]:
+        """允许出现在译文里的英文词（术语表 + 保留词表），小写。"""
+        words: set[str] = set()
+        for item in [*self.profile.keep_original, *self.profile.glossary]:
+            words.update(re.findall(r"[A-Za-z][A-Za-z\-']*", item))
+        for value in self.profile.glossary.values():
+            words.update(re.findall(r"[A-Za-z][A-Za-z\-']*", value))
+        return {w.lower() for w in words}
+
+    def _find_stray_english(self, texts: list[str]) -> list[tuple[int, str]]:
+        """找出译文里不该保留的英文词。
+
+        提示词压不住全部残留（实测 consciously、literally 都会漏出来），
+        靠程序扫一遍比继续堆提示词可靠。
+        """
+        allowed = self._allowed_english()
+        found: list[tuple[int, str]] = []
+        for index, text in enumerate(texts):
+            for word in re.findall(r"[A-Za-z][A-Za-z\-']{2,}", text):
+                if word.lower() not in allowed:
+                    found.append((index, word))
+        return found
+
     def translate_cues(self, cues: list[Cue], title: str = "") -> list[Cue]:
         """翻译全部 cue，返回中文 cue（时间轴原样复制）。"""
         size = self.config.batch_size
@@ -374,7 +401,34 @@ class Translator:
             texts = self._translate_batch(batch, title, context)
             for cue, text in zip(batch, texts, strict=True):
                 translated.append(Cue(cue.start, cue.end, wrap_zh(text)))
+
+        self._repair_stray_english(cues, translated, title)
         return translated
+
+    def _repair_stray_english(
+        self, cues: list[Cue], translated: list[Cue], title: str
+    ) -> None:
+        """把残留的未授权英文词重译掉，只动命中的那几条。"""
+        strays = self._find_stray_english([c.text for c in translated])
+        if not strays:
+            return
+        indexes = sorted({i for i, _ in strays})
+        words = sorted({w for _, w in strays})
+        print(
+            f"  发现未授权英文词 {', '.join(words)}，重译 {len(indexes)} 条",
+            flush=True,
+        )
+        extra = (
+            "上一轮译文里出现了不该保留的英文词："
+            f"{'、'.join(words)}。这些词必须译成中文，"
+            "只有术语表和「保留原文」列表里的词才允许留英文。"
+        )
+        targets = [cues[i] for i in indexes]
+        context = [cues[i - 1] for i in indexes if i > 0][: self.config.context_size]
+        fixed = self._translate_batch(targets, title, context, extra)
+        for index, text in zip(indexes, fixed, strict=True):
+            cue = translated[index]
+            translated[index] = Cue(cue.start, cue.end, wrap_zh(text))
 
     # ---------- 标题与简介 ----------
 
