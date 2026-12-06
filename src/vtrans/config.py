@@ -1,0 +1,163 @@
+"""运行期配置：路径、外部命令、环境变量。"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# B 站投稿限制（官方文档值）
+MAX_FILE_BYTES = 4 * 1024**3
+MAX_DURATION_SECONDS = 5 * 3600
+MAX_BITRATE_BPS = 60 * 1000 * 1000
+MAX_GOP_SECONDS = 10
+
+# B 站字幕语言代码，取自 https://i0.hdslb.com/bfs/subtitle/subtitle_lan.json
+# 注意：简体中文是 "zh"，不是 "zh-Hans"（后者不在官方表内）
+LAN_ZH = "zh"
+LAN_EN = "en"
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+REFERER = "https://www.bilibili.com"
+
+
+def _env_path(name: str, default: Path) -> Path:
+    raw = os.environ.get(name)
+    return Path(raw).expanduser() if raw else default
+
+
+def _load_dotenv(path: Path) -> None:
+    """把 .env 里的键值载入 os.environ。
+
+    不引入 python-dotenv 依赖：格式简单（KEY=VALUE，支持 # 注释和引号），
+    自己解析足够。只在环境变量未设置时写入，**环境变量优先级更高**。
+    """
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+# 模块导入时就加载，确保 Config 实例化前环境变量已就绪。
+# 依次尝试当前目录、用户主目录下的 .env，先找到的生效。
+for _candidate in (Path.cwd() / ".env", Path.home() / ".vtrans.env"):
+    if _candidate.is_file():
+        _load_dotenv(_candidate)
+        break
+
+
+def _env(name: str, default: str = "") -> str:
+    """读取配置值：环境变量（含 .env 载入的）优先，其次默认值。"""
+    return os.environ.get(name, default)
+
+
+@dataclass
+class Config:
+    """所有可调参数集中在此，便于 CLI 覆盖。"""
+
+    # 目录
+    home: Path = field(default_factory=lambda: _env_path("VTRANS_HOME", Path.cwd()))
+    work_dir: Path = field(init=False)
+    db_path: Path = field(init=False)
+
+    # B 站登录态有两套格式，**不能混用**：
+    # - cookie_path：给字幕接口用（bili.py），接受 Cookie-Editor 数组 / 扁平字典 /
+    #   biliup 的 LoginInfo 结构，只依赖 cookie 里的 bili_jct 作 csrf。
+    # - biliup_cookie_path：给 biliup CLI 用，必须是它自己的 LoginInfo 结构
+    #   {cookie_info:{cookies:[...]}, sso:[], platform, token_info:{access_token,...}}。
+    #   且 token_info.access_token 是手机端 OAuth 令牌，浏览器 cookie 里没有，
+    #   只能靠 `biliup login` 扫码获得——手工构造会让 biliup 校验失败（code -400）。
+    #
+    # 默认都指向 ~/.bilibili/cookies.json：`biliup login` 产出的就是这个结构，
+    # 它同时满足两边的需求（已实测：biliup list 正常、字幕接口链无 412）。
+    # 若你把两种格式分开存放，用 VTRANS_COOKIE / VTRANS_BILIUP_COOKIE 分别指定。
+    cookie_path: Path = field(
+        default_factory=lambda: _env_path("VTRANS_COOKIE", Path.home() / ".bilibili" / "cookies.json")
+    )
+    biliup_cookie_path: Path = field(
+        default_factory=lambda: _env_path(
+            "VTRANS_BILIUP_COOKIE", Path.home() / ".bilibili" / "cookies.json"
+        )
+    )
+
+    # 外部命令
+    # biliup 用 biliup/biliup（biliup-rs 已归档）。
+    # 注意：v1.3.6 起官方不再提供 macOS x86_64 预编译包，Intel Mac 需用 v1.3.5 或自行编译。
+    yt_dlp: str = field(default_factory=lambda: os.environ.get("VTRANS_YTDLP", "yt-dlp"))
+    biliup: str = field(default_factory=lambda: os.environ.get("VTRANS_BILIUP", "biliup"))
+    ffprobe: str = field(default_factory=lambda: os.environ.get("VTRANS_FFPROBE", "ffprobe"))
+
+    # 下载参数
+    max_height: int = 1080
+
+    # 翻译（OpenAI 兼容接口）
+    # 密钥只从环境变量或 .env 读取，**不要硬编码进源码**。
+    llm_base: str = field(default_factory=lambda: _env("VTRANS_LLM_BASE", ""))
+    llm_key: str = field(default_factory=lambda: _env("VTRANS_LLM_KEY", ""))
+    llm_model: str = field(default_factory=lambda: _env("VTRANS_LLM_MODEL", ""))
+
+    batch_size: int = field(default_factory=lambda: int(_env("VTRANS_BATCH_SIZE", "12")))
+    context_size: int = 3
+
+    # 单请求输出上限。**必须显式设置**：不设时服务端按上下文窗口估算预期输出，
+    # 该估算值常超出账户配额，直接报 Request too large（OTPM 超限）。
+    llm_max_output_tokens: int = field(
+        default_factory=lambda: int(_env("VTRANS_MAX_OUTPUT_TOKENS", "700"))
+    )
+
+    # 限流参数。实测 Groq 该账号 OTPM 仅 1000（每分钟输出 token 上限）、
+    # TPM 8000，批间不间隔必撞 429。额度大时可调小 BATCH_DELAY 或设 0，
+    # 并把 BATCH_SIZE 调大。撞到单请求上限时程序会自动拆批。
+    llm_batch_delay: float = field(
+        default_factory=lambda: float(_env("VTRANS_BATCH_DELAY", "20"))
+    )
+    llm_max_retries: int = field(
+        default_factory=lambda: int(_env("VTRANS_LLM_RETRIES", "6"))
+    )
+
+    # 投稿参数
+    tid: int = 171
+    copyright: int = 2  # 1=自制 2=转载
+    tags: str = "搬运,翻译"
+    review_poll_seconds: int = 300
+    review_timeout_seconds: int = 24 * 3600
+
+    def __post_init__(self) -> None:
+        self.home = self.home.resolve()
+        self.work_dir = self.home / "work"
+        self.db_path = self.home / "state.db"
+
+    def ensure_dirs(self) -> None:
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+
+    def job_dir(self, video_id: str) -> Path:
+        path = self.work_dir / video_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def require_llm(self) -> None:
+        missing = [
+            name
+            for name, value in (
+                ("VTRANS_LLM_BASE", self.llm_base),
+                ("VTRANS_LLM_KEY", self.llm_key),
+                ("VTRANS_LLM_MODEL", self.llm_model),
+            )
+            if not value
+        ]
+        if missing:
+            raise RuntimeError(
+                f"缺少翻译模型配置：{', '.join(missing)}\n"
+                f"请在项目根目录创建 .env 文件（可参考 .env.example），"
+                f"或直接设置同名环境变量。"
+            )

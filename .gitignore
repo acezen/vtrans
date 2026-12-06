@@ -1,0 +1,8 @@
+work/
+state.db
+.venv/
+__pycache__/
+*.pyc
+cookies.json
+.env
+.DS_Store
