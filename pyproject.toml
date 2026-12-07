@@ -1,8 +1,23 @@
 [project]
 name = "vtrans"
 version = "0.1.0"
-description = "YouTube 视频下载、字幕翻译、B 站自动投稿流水线"
+description = "YouTube 视频下载、LLM 字幕翻译、B 站投稿与中英双轨字幕上传的自动化流水线"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+keywords = ["bilibili", "youtube", "subtitle", "translation", "yt-dlp", "biliup"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Text Processing :: Linguistic",
+]
 dependencies = [
     "typer>=0.12",
     "httpx>=0.27",
