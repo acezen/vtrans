@@ -30,7 +30,7 @@ vtrans run "https://www.youtube.com/watch?v=xxxxxxxxxxx"
 ```bash
 git clone https://github.com/<your-name>/vtrans.git
 cd vtrans && uv sync
-./tools/install_cli.sh     # 生成 ~/.local/bin/vtrans，任意目录可调用
+./install_cli.sh           # 生成 ~/.local/bin/vtrans，任意目录可调用
 ```
 
 ## 配置

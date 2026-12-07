@@ -5,10 +5,11 @@
 # 这样 .env / work/ / state.db 始终落在项目里，从任何目录调用都不会
 # 在别处生成 work、state.db。
 #
-# 用法：./tools/install_cli.sh
+# 用法：./install_cli.sh
 set -eu
 
-PROJECT="$(cd "$(dirname "$0")/.." && pwd)"
+# 本脚本就放在项目根目录，dirname 即为项目路径
+PROJECT="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 TARGET="${BIN_DIR}/vtrans"
 
