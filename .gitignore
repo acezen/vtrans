@@ -6,3 +6,16 @@ __pycache__/
 cookies.json
 .env
 .DS_Store
+
+# WorkBuddy 本地工作记忆（个人笔记，不进仓库）
+.workbuddy/
+
+# 编辑器/系统
+.vscode/
+.idea/
+*.swp
+
+# 构建产物
+dist/
+build/
+*.egg-info/
