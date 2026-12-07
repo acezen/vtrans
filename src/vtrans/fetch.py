@@ -81,14 +81,20 @@ def download(config: Config, url: str, video_id: str) -> Media:
     cmd = [
         config.yt_dlp,
         "--no-playlist",
+        # 版本检查只是提示，真跑起来会刷 6 行警告、把真正的错误挤到视野外
+        "--no-update",
         "--format",
         fmt,
         "--merge-output-format",
         "mp4",
         "--write-subs",
         "--write-auto-subs",
+        # 必须用显式列表。`en.*` 在这里是正则而非通配，`.` 匹配任意字符，
+        # 会把 `en-fr`/`en-de` 这类**自动翻译轨**一并拖下来：每条轨单独发一次
+        # timedtext 请求，请求数翻倍就容易被 YouTube 限流（实测 en-fr 报 429，
+        # 而真正要用的 en 早就下完了）。
         "--sub-langs",
-        "en.*",
+        "en,en-orig,en-US,en-GB",
         "--sub-format",
         "json3",
         "--write-info-json",
@@ -103,11 +109,20 @@ def download(config: Config, url: str, video_id: str) -> Media:
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if result.returncode != 0:
-        raise FetchError(f"下载失败：{result.stderr.strip()[-800:]}")
+        # yt-dlp 对「任一字幕轨失败」也返回非 0，哪怕视频和需要的那条字幕
+        # 已经完整落盘。先看产物是否齐备，缺了才算真失败，否则继续走流程。
+        if not (_has_video(job_dir, video_id) and _find_subtitle(job_dir, video_id)):
+            raise FetchError(f"下载失败：{_error_excerpt(result.stderr)}")
+        print(
+            "  yt-dlp 报了非致命错误（部分字幕轨失败），视频与英文字幕已就绪，继续",
+            flush=True,
+        )
 
     info_path = job_dir / f"{video_id}.info.json"
     if not info_path.exists():
-        raise FetchError(f"缺少 info.json：{info_path}")
+        # 字幕轨报错时 yt-dlp 会在写元数据之前中断，落盘只剩视频和字幕。
+        # 少一次元数据请求就能齐活，比整单重下 100+ MB 划算得多。
+        _refill_info_json(config, url, info_path)
     info = json.loads(info_path.read_text(encoding="utf-8"))
 
     video_path = _find_video(job_dir, video_id)
@@ -125,14 +140,64 @@ def download(config: Config, url: str, video_id: str) -> Media:
     )
 
 
+def _refill_info_json(config: Config, url: str, info_path: Path) -> None:
+    """只取元数据，补上 yt-dlp 中断时没写成的 info.json。"""
+    result = subprocess.run(
+        [
+            config.yt_dlp,
+            "--no-playlist",
+            "--no-update",
+            "--skip-download",
+            "--dump-single-json",
+            url,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        raise FetchError(f"缺少元数据且补取失败：{_error_excerpt(result.stderr)}")
+    info_path.write_text(result.stdout.strip() + "\n", encoding="utf-8")
+
+
+def _error_excerpt(stderr: str) -> str:
+    """只抛出真正有用的错误行。
+
+    整段 stderr 动辄上千行，先前的做法是取尾部 800 字符，结果真正的
+    `ERROR:` 常被一堆 WARNING 冲掉。这里优先摘 ERROR 行，没有再退回尾部。
+    """
+    lines = [ln.strip() for ln in stderr.splitlines() if ln.strip().startswith("ERROR:")]
+    if lines:
+        return " ｜ ".join(lines[-3:])
+    return stderr.strip()[-500:]
+
+
+def _has_video(job_dir: Path, video_id: str) -> bool:
+    try:
+        _find_video(job_dir, video_id)
+    except FetchError:
+        return False
+    return True
+
+
 def _find_video(job_dir: Path, video_id: str) -> Path:
     for ext in ("mp4", "mkv", "webm", "mov"):
         candidate = job_dir / f"{video_id}.{ext}"
-        if candidate.exists():
+        if candidate.exists() and candidate.stat().st_size > 0:
             return candidate
     raise FetchError(f"下载完成但找不到视频文件：{job_dir}")
 
 
 def _find_subtitle(job_dir: Path, video_id: str) -> Path | None:
-    candidates = sorted(job_dir.glob(f"{video_id}*.json3"))
-    return candidates[0] if candidates else None
+    """挑一份可用的英文字幕。
+
+    优先精确的 `en`（人工轨优先于自动轨，也最稳定），其次 `en-orig` /
+    `en-US` 等变体。yt-dlp 失败中断时可能留下 0 字节的占位文件，一并排除。
+    """
+    candidates = [
+        p for p in job_dir.glob(f"{video_id}.en*.json3") if p.stat().st_size > 0
+    ]
+    for path in candidates:
+        if path.name == f"{video_id}.en.json3":
+            return path
+    return sorted(candidates)[0] if candidates else None

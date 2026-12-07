@@ -81,6 +81,7 @@ vtrans check               # 校验登录态
 | 创作中心接口 412 风控 | 退回公开接口 `/x/web-interface/view` |
 | `/x/player/wbi/v2` 字幕恒为空 | 改用 `/x/player/v2` |
 | yt-dlp 默认优先 AV1 | 强制 `avc1` 优先，低码率 AV1 二次压缩更糊 |
+| `--sub-langs en.*` 会连 `en-fr` 一起下 | 它是正则不是通配；改显式列表 `en,en-orig,en-US,en-GB`，且丢轨不再整单失败 |
 | 输出被 max_tokens 截断 | 捞回已完成条目，只补译缺失的 |
 | reasoning 模型正文为空 | `thinking: disabled` |
 
