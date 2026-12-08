@@ -29,6 +29,15 @@ def _env_path(name: str, default: Path) -> Path:
     return Path(raw).expanduser() if raw else default
 
 
+def _env_cookies() -> Path | None:
+    """可选的 YouTube cookies.txt。没设或文件不存在时返回 None。"""
+    raw = os.environ.get("VTRANS_YT_COOKIES")
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    return path if path.is_file() else None
+
+
 def _load_dotenv(path: Path) -> None:
     """把 .env 里的键值载入 os.environ。
 
@@ -163,6 +172,33 @@ class Config:
         default_factory=lambda: int(_env("VTRANS_LLM_CONCURRENCY", "2"))
     )
 
+    # YouTube 登录态（Netscape 格式 cookies.txt，可选）。
+    # timedtext 对未登录 IP 的配额很低，抓一整个播放列表几乎必然吃 429；
+    # 带上登录 cookie 后配额高得多。没有这个文件就按匿名跑。
+    yt_cookies: Path | None = field(default_factory=lambda: _env_cookies())
+
+    def yt_cookie_args(self) -> list[str]:
+        """给 yt-dlp 的 cookie 参数；没配置或文件不存在时为空。"""
+        if self.yt_cookies and self.yt_cookies.is_file():
+            return ["--cookies", str(self.yt_cookies)]
+        return []
+
+    # biliup 上传并发（`--limit`，单文件分片并发）。多 P 一次性上传十几个
+    # 分片时，B 站会对整个账号限流（code 601「上传视频过快」）。
+    # 降到 2 能显著减少触发概率，代价是慢一些。
+    upload_limit: int = field(
+        default_factory=lambda: int(_env("VTRANS_UPLOAD_LIMIT", "2"))
+    )
+
+    # YouTube 字幕并发与间隔。timedtext 比视频下载敏感得多：实测 3 路并发抓
+    # 16 集的字幕，一半直接 429。默认串行 + 每两次请求间隔 2 秒。
+    subtitle_concurrency: int = field(
+        default_factory=lambda: int(_env("VTRANS_SUBTITLE_CONCURRENCY", "1"))
+    )
+    subtitle_interval: float = field(
+        default_factory=lambda: float(_env("VTRANS_SUBTITLE_INTERVAL", "2"))
+    )
+
     def __post_init__(self) -> None:
         self.home = self.home.resolve()
         self.work_dir = self.home / "work"
@@ -181,7 +217,10 @@ class Config:
         from . import gate
 
         gate.configure(
-            platform=self.platform_concurrency, llm=self.llm_concurrency
+            platform=self.platform_concurrency,
+            llm=self.llm_concurrency,
+            subtitles=self.subtitle_concurrency,
+            subtitle_interval=self.subtitle_interval,
         )
 
     def require_llm(self) -> None:

@@ -16,9 +16,11 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import log as log_mod
 from .config import (
     MAX_BITRATE_BPS,
     MAX_DURATION_SECONDS,
@@ -32,6 +34,20 @@ class PublishError(RuntimeError):
 
 
 _BVID = re.compile(r"BV[0-9A-Za-z]{10}")
+
+# 账号级上传限流的返回码：601「您上传视频过快，请您稍作休息后再继续」
+RATE_LIMIT_CODE = "601"
+
+# 限流重试轮次与基准等待。601 的冷却窗口比 429 长得多，实测十几 P 一次投
+# 需要等几分钟；逐轮加长间隔比固定间隔更省时间。
+UPLOAD_ROUNDS = 3
+UPLOAD_ROUND_SLEEP = 120.0
+
+
+def _is_rate_limited(output: str) -> bool:
+    return RATE_LIMIT_CODE in output and (
+        "rate limit" in output.lower() or "上传视频过快" in output
+    )
 
 
 @dataclass
@@ -213,6 +229,10 @@ def upload(
         desc,
         "--tag",
         tags if tags is not None else config.tags,
+        # 多 P 一次传十几个文件时，B 站会按账号限流（601 上传视频过快）。
+        # 降低单文件分片并发能明显减少触发概率。
+        "--limit",
+        str(max(1, config.upload_limit)),
     ]
     if source:
         cmd += ["--source", source]
@@ -223,10 +243,31 @@ def upload(
     if dry_run:
         return "DRY_RUN"
 
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    combined = f"{result.stdout}\n{result.stderr}"
-    if result.returncode != 0:
-        raise PublishError(f"biliup 投稿失败：{combined.strip()[-800:]}")
+    # 601 是账号级上传限流，等一会儿就能继续。biliup 自己会重试几次，
+    # 但 16 P 这种量级常常重试完仍然撞墙，这里再兜几轮，每轮拉长间隔。
+    combined = ""
+    for attempt in range(UPLOAD_ROUNDS):
+        if attempt:
+            wait = UPLOAD_ROUND_SLEEP * attempt
+            log_mod.log(
+                f"  上传被限流（601），{wait:.0f}s 后重试"
+                f"（第 {attempt + 1}/{UPLOAD_ROUNDS} 轮）"
+            )
+            time.sleep(wait)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        combined = f"{result.stdout}\n{result.stderr}"
+        if result.returncode == 0:
+            break
+        if not _is_rate_limited(combined):
+            raise PublishError(f"biliup 投稿失败：{combined.strip()[-800:]}")
+    else:
+        raise PublishError(
+            "biliup 投稿失败：上传持续被限流（601 上传视频过快）。"
+            "B 站对单账号的上传频率有硬限制，建议隔一段时间再重试，"
+            "或把 VTRANS_UPLOAD_LIMIT 调低（当前 "
+            f"{config.upload_limit}）。\n"
+            f"biliup 输出尾部：{combined.strip()[-600:]}"
+        )
 
     match = _BVID.search(combined)
     if match:

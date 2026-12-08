@@ -149,6 +149,9 @@ pending → preparing → ready → published → done
 | yt-dlp 默认优先 AV1 | 强制 `avc1` 优先，低码率 AV1 二次压缩更糊 |
 | `--sub-langs en.*` 会连 `en-fr` 一起下 | 它是正则不是通配；改显式列表 `en,en-orig,en-US,en-GB`，且丢轨不再整单失败 |
 | 输出被 max_tokens 截断 | 捞回已完成条目，只补译缺失的 |
+| 字幕 429 连视频一起丢 | 视频与字幕分两步下载，字幕失败只丢字幕；字幕串行 + 间隔，语言逐个试（en → en-orig），多轮退避 |
+| `en` 轨间歇 429 而 `en-orig` 正常 | 两者是同一份英文；按候选列表逐个请求，拿到即停，不一次请求 4 条轨 |
+| 多 P 上传撞 601「上传视频过快」 | 账号级限流，与文件大小无关；降低 `--limit` 并多轮退避，仍不行只能等冷却 |
 | reasoning 模型正文为空 | `thinking: disabled` |
 
 ## 已知限制

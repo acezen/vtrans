@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -538,3 +540,180 @@ class CollectionAsTaskTest(unittest.TestCase):
             ):
                 results = runner_mod.resume_many(cfg, None, None, jobs=2)
             self.assertEqual(results, [], "分 P 不该被当成独立任务推进")
+
+
+class SubtitleGateTest(unittest.TestCase):
+    """字幕请求要串行且有间隔——3 路并发能打出一半 429。"""
+
+    def test_interval_is_enforced_between_calls(self) -> None:
+        import time
+
+        from vtrans import gate
+
+        gate.configure(subtitles=1, subtitle_interval=0.15)
+        stamps: list[float] = []
+
+        def worker() -> None:
+            with gate.subtitles():
+                stamps.append(time.monotonic())
+
+        threads = [threading.Thread(target=worker) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        stamps.sort()
+        gaps = [b - a for a, b in zip(stamps, stamps[1:], strict=False)]
+        # 每次请求之间至少隔一个间隔（留一点调度余量）
+        self.assertTrue(all(g >= 0.12 for g in gaps), f"间隔不足：{gaps}")
+
+    def test_serial_by_default(self) -> None:
+        from vtrans import gate
+
+        gate.configure(subtitles=1, subtitle_interval=0)
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        def worker() -> None:
+            nonlocal active, peak
+            with gate.subtitles():
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                time.sleep(0.02)
+                with lock:
+                    active -= 1
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(peak, 1, "字幕请求应串行")
+
+
+class SubtitleFallbackTest(unittest.TestCase):
+    """en 挂了要能落到 en-orig，而不是整单失败。"""
+
+    def test_falls_back_to_next_language(self) -> None:
+        from vtrans import fetch as fetch_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp)
+            cfg = Config(home=job_dir)
+            attempts: list[str] = []
+
+            def fake_run(cmd, **kw):
+                lang = cmd[cmd.index("--sub-langs") + 1]
+                attempts.append(lang)
+                # 前两个语言失败，第三个成功
+                if len(attempts) < 3:
+                    return mock.Mock(returncode=1, stderr="ERROR: 429 Too Many Requests")
+                (job_dir / f"vid.en-GB.json3").write_text('{"events":[]}', encoding="utf-8")
+                return mock.Mock(returncode=0, stderr="")
+
+            with (
+                mock.patch.object(fetch_mod.subprocess, "run", fake_run),
+                mock.patch.object(fetch_mod.time, "sleep"),
+            ):
+                fetch_mod._download_subtitles(
+                    cfg, "https://youtu.be/vid", "vid", job_dir
+                )
+
+            self.assertEqual(attempts, ["en", "en-orig", "en-US"])
+            self.assertIsNotNone(fetch_mod._find_subtitle(job_dir, "vid"))
+
+    def test_raises_when_all_languages_fail(self) -> None:
+        from vtrans import fetch as fetch_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp)
+            cfg = Config(home=job_dir)
+
+            def fake_run(cmd, **kw):
+                return mock.Mock(returncode=1, stderr="ERROR: 429 Too Many Requests")
+
+            with (
+                mock.patch.object(fetch_mod.subprocess, "run", fake_run),
+                mock.patch.object(fetch_mod.time, "sleep"),
+            ):
+                with self.assertRaises(fetch_mod.FetchError) as ctx:
+                    fetch_mod._download_subtitles(
+                        cfg, "https://youtu.be/vid", "vid", job_dir
+                    )
+            # 报错要说明视频已下载，重试只抓字幕
+            self.assertIn("视频已下载完成", str(ctx.exception))
+
+    def test_skips_when_subtitle_already_present(self) -> None:
+        from vtrans import fetch as fetch_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp)
+            cfg = Config(home=job_dir)
+            (job_dir / "vid.en.json3").write_text('{"events":[]}', encoding="utf-8")
+            called: list = []
+
+            def fake_run(cmd, **kw):
+                called.append(cmd)
+                return mock.Mock(returncode=0, stderr="")
+
+            with (
+                mock.patch.object(fetch_mod.subprocess, "run", fake_run),
+                mock.patch.object(fetch_mod.time, "sleep"),
+            ):
+                fetch_mod._download_subtitles(
+                    cfg, "https://youtu.be/vid", "vid", job_dir
+                )
+            self.assertEqual(called, [], "已有字幕不该再请求")
+
+
+class DownloadSplitTest(unittest.TestCase):
+    """视频与字幕分开下：字幕失败不该丢掉已下载的视频。"""
+
+    def test_video_survives_subtitle_failure(self) -> None:
+        from vtrans import fetch as fetch_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp)
+            cfg = Config(home=job_dir)
+            video_id = "vid00000001"
+
+            def fake_run(cmd, **kw):
+                joined = " ".join(cmd)
+                if "--skip-download" in cmd:
+                    return mock.Mock(returncode=1, stderr="ERROR: 429 Too Many Requests")
+                # 视频阶段：造出文件
+                (job_dir / f"{video_id}.mp4").write_bytes(b"video")
+                (job_dir / f"{video_id}.info.json").write_text(
+                    json.dumps({"title": "T", "duration": 1}), encoding="utf-8"
+                )
+                return mock.Mock(returncode=0, stderr="")
+
+            with mock.patch.object(fetch_mod.subprocess, "run", fake_run):
+                with self.assertRaises(fetch_mod.FetchError):
+                    fetch_mod.download(cfg, "https://youtu.be/x", video_id)
+
+            # 字幕失败，但视频已经落盘，重试不必重下
+            self.assertTrue((job_dir / f"{video_id}.mp4").exists())
+
+    def test_skips_video_when_present(self) -> None:
+        from vtrans import fetch as fetch_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp)
+            cfg = Config(home=job_dir)
+            video_id = "vid00000002"
+            (job_dir / f"{video_id}.mp4").write_bytes(b"v")
+            (job_dir / f"{video_id}.info.json").write_text("{}", encoding="utf-8")
+
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kw):
+                calls.append(list(cmd))
+                return mock.Mock(returncode=0, stderr="")
+
+            with mock.patch.object(fetch_mod.subprocess, "run", fake_run):
+                fetch_mod._download_video(cfg, "https://youtu.be/x", video_id, job_dir)
+            self.assertEqual(calls, [], "视频已在盘上就不该再请求")
