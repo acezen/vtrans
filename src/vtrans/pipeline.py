@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from . import fetch as fetch_mod
+from . import log as log_mod
 from . import publish as publish_mod
 from . import subtitle as sub_mod
 from .bili import STATE_PASSED, BiliClient, BiliError
@@ -25,14 +26,23 @@ class PipelineError(RuntimeError):
 
 
 class Pipeline:
-    def __init__(self, config: Config, profile: DomainProfile | None = None) -> None:
+    def __init__(
+        self,
+        config: Config,
+        profile: DomainProfile | None = None,
+        store: Store | None = None,
+    ) -> None:
         self.config = config
         self.profile = profile or DomainProfile.default()
         config.ensure_dirs()
-        self.store = Store(config.db_path)
+        # store 可外部注入：并行跑多个视频时共用一个连接，避免各自开连接
+        # 撞 SQLite 的写锁。传进来时所有权也归外部，close 不关它。
+        self._owns_store = store is None
+        self.store = store or Store(config.db_path)
 
     def close(self) -> None:
-        self.store.close()
+        if self._owns_store:
+            self.store.close()
 
     # ---------- 入口 ----------
 
@@ -205,7 +215,7 @@ class Pipeline:
         info = publish_mod.probe(self.config, video_path)
         warnings = publish_mod.validate(info)
         for warning in warnings:
-            print(f"  ⚠️ {warning}")
+            log_mod.log(f"  ⚠️ {warning}")
 
         cover = job_dir / "cover.jpg"
         if not cover.exists():
@@ -224,7 +234,7 @@ class Pipeline:
             dry_run=dry_run,
         )
         if dry_run:
-            print(f"  [dry-run] 跳过真实投稿，标题：{meta_zh['title']}")
+            log_mod.log(f"  [dry-run] 跳过真实投稿，标题：{meta_zh['title']}")
             self.store.advance(job.video_id, State.PUBLISHED, "dry-run")
             return
 
@@ -234,7 +244,7 @@ class Pipeline:
             f"已投稿 {bvid}（{info.width}x{info.height} {info.codec}）",
             bvid=bvid,
         )
-        print(f"  已投稿 {bvid}，等待审核通过后再推送字幕")
+        log_mod.log(f"  已投稿 {bvid}，等待审核通过后再推送字幕")
 
     def _review_status(self, job: Job) -> tuple[bool, str]:
         """(是否通过, 状态文案)。创作中心接口吃 412 时退回公开接口。
@@ -261,14 +271,15 @@ class Pipeline:
                 passed, desc = self._review_status(job)
             except Exception as exc:  # noqa: BLE001 - 风控/网络抖动不该判任务失败
                 passed, desc = False, f"查询失败：{type(exc).__name__}"
+            name = job.bvid or job.video_id
             if passed:
-                print(f"  {job.bvid} 审核已通过（{desc}）")
+                log_mod.log(f"  {name} 审核已通过（{desc}）")
                 return True
             if not wait or time.monotonic() > deadline:
-                print(f"  {job.bvid} 审核未通过（{desc}），稍后再试")
+                log_mod.log(f"  {name} 审核未通过（{desc}），稍后再试")
                 return False
-            print(
-                f"  {job.bvid} 审核中（{desc}），"
+            log_mod.log(
+                f"  {name} 审核中（{desc}），"
                 f"{self.config.review_poll_seconds}s 后重试"
             )
             time.sleep(self.config.review_poll_seconds)

@@ -146,6 +146,23 @@ class Config:
         default_factory=lambda: int(_env("VTRANS_REVIEW_TIMEOUT", "86400"))
     )
 
+    # ---------- 并行 ----------
+    # 一次传入多个视频时，同时跑几个。瓶颈在 YouTube 下载与 LLM 限流：
+    # 并发太高会被 YouTube 限流（实测字幕轨 429），也会把 LLM 的 TPM 打满。
+    parallel_jobs: int = field(default_factory=lambda: int(_env("VTRANS_JOBS", "3")))
+
+    # B 站接口并发上限。投稿、查审核、推字幕共用一套登录态，几秒内连发几次
+    # 就会吃 412 风控，默认串行；确认账号额度足够再往上调。
+    platform_concurrency: int = field(
+        default_factory=lambda: int(_env("VTRANS_PLATFORM_CONCURRENCY", "1"))
+    )
+
+    # LLM 并发上限。翻译本身有重试和退避，但并发过高会一直在退避里空转，
+    # 反而不如老老实实 2 路。
+    llm_concurrency: int = field(
+        default_factory=lambda: int(_env("VTRANS_LLM_CONCURRENCY", "2"))
+    )
+
     def __post_init__(self) -> None:
         self.home = self.home.resolve()
         self.work_dir = self.home / "work"
@@ -158,6 +175,14 @@ class Config:
         path = self.work_dir / video_id
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    def apply_gates(self) -> None:
+        """按配置设置 B 站与 LLM 的并发闸门，必须在启动工作线程前调用。"""
+        from . import gate
+
+        gate.configure(
+            platform=self.platform_concurrency, llm=self.llm_concurrency
+        )
 
     def require_llm(self) -> None:
         missing = [

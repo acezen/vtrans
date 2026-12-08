@@ -7,9 +7,10 @@ from pathlib import Path
 
 import typer
 
+from . import runner
 from .config import Config
 from .domain import DomainProfile
-from .pipeline import Pipeline
+from .pipeline import Pipeline, PipelineError
 from .state import State
 
 app = typer.Typer(help="YouTube 视频下载、字幕翻译、B 站自动投稿", no_args_is_help=True)
@@ -30,39 +31,98 @@ def _profile(path: Path | None) -> DomainProfile:
 
 @app.command()
 def run(
-    url: str = typer.Argument(..., help="YouTube 视频地址"),
+    urls: list[str] = typer.Argument(..., help="YouTube 视频地址，可传多个并行处理"),
     home: Path = typer.Option(None, help="工作目录，默认当前目录"),
     dry_run: bool = typer.Option(False, "--dry-run", help="走到投稿前，不实际上传"),
     profile: Path = typer.Option(
         None, "--profile", help="领域档案 JSON，默认用内置攀岩档案"
     ),
+    jobs: int = typer.Option(
+        0, "--jobs", "-j", help="并发数，默认取 VTRANS_JOBS（3）；1 表示串行"
+    ),
 ) -> None:
-    """下载 → 规整字幕 → 翻译 → 投稿 → 盯审核推字幕（可用 VTRANS_AUTO_FOLLOW=0 关掉）。"""
-    pipeline = Pipeline(_config(home), _profile(profile))
-    try:
-        job = pipeline.run(url, dry_run=dry_run)
-        typer.echo(f"\n任务 {job.video_id} 当前状态：{job.state}")
-        if job.bvid:
-            typer.echo(f"稿件：https://www.bilibili.com/video/{job.bvid}")
-        if job.state == State.PUBLISHED:
+    """下载 → 规整字幕 → 翻译 → 投稿 → 盯审核推字幕（可用 VTRANS_AUTO_FOLLOW=0 关掉）。
+
+    传多个地址时并行跑，各任务互不影响；单个视频失败不会中断其它视频。
+    """
+    config = _config(home)
+    domain = _profile(profile)
+    results = runner.run_many(
+        config, domain, urls, dry_run=dry_run, jobs=jobs or None
+    )
+
+    if len(urls) == 1 and len(results) == 1:
+        # 单视频保持原样输出，脚本里已有的解析不受影响
+        result = results[0]
+        if result.error:
+            typer.echo(f"任务失败：{result.error}", err=True)
+            raise typer.Exit(1)
+        typer.echo(f"\n任务 {result.video_id} 当前状态：{result.state}")
+        if result.bvid:
+            typer.echo(f"稿件：https://www.bilibili.com/video/{result.bvid}")
+        if result.state == State.PUBLISHED:
             typer.echo("稿件审核未通过，稍后执行 `vtrans resume --wait` 继续推送字幕")
-    finally:
-        pipeline.close()
+        return
+
+    _print_summary(results, dry_run=dry_run)
+    if any(result.error for result in results):
+        raise typer.Exit(1)
+
+
+def _print_summary(results: list[runner.JobResult], dry_run: bool = False) -> None:
+    """多视频的汇总表：一眼看出哪些成了、哪些失败、失败在哪。"""
+    ok = [r for r in results if r.ok]
+    typer.echo("")
+    typer.echo(f"共 {len(results)} 个视频：成功 {len(ok)}，失败 {len(results) - len(ok)}")
+    for result in results:
+        name = result.video_id or result.source_url
+        if result.error:
+            typer.echo(f"  ✗ {name}  {result.error}", err=True)
+            continue
+        line = f"  ✓ {name}  {result.state}"
+        if result.bvid:
+            line += f"  https://www.bilibili.com/video/{result.bvid}"
+        typer.echo(line)
+    # dry-run 本来就停在 published，不需要提示补推字幕
+    pending = (
+        []
+        if dry_run
+        else [r for r in results if r.state == State.PUBLISHED and not r.error]
+    )
+    if pending:
+        typer.echo("")
+        typer.echo("以下稿件审核未通过，稍后执行 `vtrans resume --wait` 继续推送字幕：")
+        for result in pending:
+            typer.echo(f"  {result.video_id}")
 
 
 @app.command()
 def resume(
-    video_id: str = typer.Argument(None, help="指定视频 ID；省略则处理所有待审核任务"),
+    video_ids: list[str] = typer.Argument(None, help="指定视频 ID；省略则处理所有待审核任务"),
     home: Path = typer.Option(None, help="工作目录"),
     wait: bool = typer.Option(False, "--wait", help="轮询等待审核通过，而不是只检查一次"),
+    jobs: int = typer.Option(
+        0, "--jobs", "-j", help="并发数，默认取 VTRANS_JOBS（3）；1 表示串行"
+    ),
 ) -> None:
     """等审核通过后推送中英双轨字幕；推送完成即结束。"""
-    pipeline = Pipeline(_config(home))
     try:
-        for job in pipeline.resume(video_id, wait=wait):
-            typer.echo(f"{job.video_id}: {job.state}")
-    finally:
-        pipeline.close()
+        results = runner.resume_many(
+            _config(home), None, video_ids or None, wait=wait, jobs=jobs or None
+        )
+    except PipelineError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if not results:
+        typer.echo("没有待审核的任务")
+        return
+    for result in results:
+        line = f"{result.video_id}: {result.state}"
+        if result.error:
+            line += f"  [错误] {result.error}"
+        typer.echo(line)
+    if any(result.error for result in results):
+        raise typer.Exit(1)
 
 
 @app.command()

@@ -19,6 +19,7 @@ from typing import Any
 
 import httpx
 
+from . import gate
 from .config import REFERER, USER_AGENT
 
 API = "https://api.bilibili.com"
@@ -110,7 +111,8 @@ class BiliClient:
         轮询审核时几秒内连发多次请求很容易吃 412，不重试会直接把任务标成失败。
         """
         for attempt in range(retries):
-            response = self.client.get(url, params=params)
+            with gate.platform():
+                response = self.client.get(url, params=params)
             if response.status_code in (412, 429) or response.status_code >= 500:
                 if attempt == retries - 1:
                     raise BiliError(
@@ -127,7 +129,8 @@ class BiliClient:
     # ---------- 登录态 ----------
 
     def check_login(self) -> dict[str, Any]:
-        response = self.client.get(f"{API}/x/web-interface/nav")
+        with gate.platform():
+            response = self.client.get(f"{API}/x/web-interface/nav")
         response.raise_for_status()
         payload = response.json()
         if payload.get("code") != 0:
@@ -185,7 +188,7 @@ class BiliClient:
 
     def upload_subtitle_file(self, srt_path: Path) -> str:
         """上传 SRT 到 B 站字幕存储，返回文件 URL。"""
-        with srt_path.open("rb") as handle:
+        with srt_path.open("rb") as handle, gate.platform():
             response = self.client.post(
                 f"{API}/x/upload/web/image",
                 params={"t": _now_ms(), "csrf": self.csrf},
@@ -210,19 +213,20 @@ class BiliClient:
         """
         if not tracks:
             raise BiliError("tracks 不能为空")
-        response = self.client.post(
-            f"{API}/x/v2/dm/subtitle/draft/preSave",
-            params={"t": _now_ms(), "csrf": self.csrf},
-            # 该接口要求 multipart：附加一个空文件分片强制走 multipart 而非 urlencoded
-            data={
-                "oid": str(oid),
-                "type": "1",
-                "aid": str(aid),
-                "csrf": self.csrf,
-                "files": json.dumps(tracks, ensure_ascii=False),
-            },
-            files={"__multipart__": ("", b"", "application/octet-stream")},
-        )
+        with gate.platform():
+            response = self.client.post(
+                f"{API}/x/v2/dm/subtitle/draft/preSave",
+                params={"t": _now_ms(), "csrf": self.csrf},
+                # 该接口要求 multipart：附加一个空文件分片强制走 multipart 而非 urlencoded
+                data={
+                    "oid": str(oid),
+                    "type": "1",
+                    "aid": str(aid),
+                    "csrf": self.csrf,
+                    "files": json.dumps(tracks, ensure_ascii=False),
+                },
+                files={"__multipart__": ("", b"", "application/octet-stream")},
+            )
         response.raise_for_status()
         payload = response.json()
         code = payload.get("code")

@@ -8,6 +8,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import log as log_mod
 from .config import Config
 
 
@@ -48,13 +49,14 @@ def resolve_video_id(config: Config, url: str) -> str:
     if _VIDEO_ID.match(url.strip()):
         return url.strip()
     result = subprocess.run(
-        [config.yt_dlp, "--skip-download", "--print", "%(id)s", url],
+        [config.yt_dlp, "--no-playlist", "--no-update", "--skip-download",
+         "--print", "%(id)s", url],
         capture_output=True,
         text=True,
         check=False,
     )
     if result.returncode != 0:
-        raise FetchError(f"yt-dlp 无法解析地址：{result.stderr.strip()[:400]}")
+        raise FetchError(f"yt-dlp 无法解析地址：{_error_excerpt(result.stderr)}")
     video_id = result.stdout.strip().splitlines()[-1].strip() if result.stdout.strip() else ""
     if not _VIDEO_ID.match(video_id):
         raise FetchError(f"拿到的 video_id 不合法：{video_id!r}")
@@ -113,9 +115,8 @@ def download(config: Config, url: str, video_id: str) -> Media:
         # 已经完整落盘。先看产物是否齐备，缺了才算真失败，否则继续走流程。
         if not (_has_video(job_dir, video_id) and _find_subtitle(job_dir, video_id)):
             raise FetchError(f"下载失败：{_error_excerpt(result.stderr)}")
-        print(
-            "  yt-dlp 报了非致命错误（部分字幕轨失败），视频与英文字幕已就绪，继续",
-            flush=True,
+        log_mod.log(
+            "  yt-dlp 报了非致命错误（部分字幕轨失败），视频与英文字幕已就绪，继续"
         )
 
     info_path = job_dir / f"{video_id}.info.json"

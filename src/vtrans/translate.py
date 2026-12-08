@@ -15,6 +15,8 @@ import time
 
 import httpx
 
+from . import gate
+from . import log as log_mod
 from .config import Config
 from .domain import DomainProfile
 from .subtitle import Cue, wrap_zh
@@ -207,11 +209,12 @@ class Translator:
         """调模型。遇到网关/服务端临时故障时退避重试。"""
         last_error: Exception | None = None
         for attempt in range(self.config.llm_max_retries):
-            response = self.client.post(
-                "/chat/completions",
-                headers={"Authorization": f"Bearer {self.config.llm_key}"},
-                json=self._payload(system, user, temperature),
-            )
+            with gate.llm():
+                response = self.client.post(
+                    "/chat/completions",
+                    headers={"Authorization": f"Bearer {self.config.llm_key}"},
+                    json=self._payload(system, user, temperature),
+                )
             if _needs_split(response):
                 raise BatchOverflow(response.text[:300])
             if response.status_code in RETRYABLE_STATUS or _is_transient(response):
@@ -251,7 +254,7 @@ class Translator:
         if wait is None:
             wait = min(2**attempt * 2, 30)
 
-        print(f"    请求失败，等待 {wait:.0f}s 后重试（第 {attempt + 2} 次）", flush=True)
+        log_mod.log(f"    请求失败，等待 {wait:.0f}s 后重试（第 {attempt + 2} 次）")
         time.sleep(wait)
 
     # ---------- 提示词组装 ----------
@@ -282,7 +285,7 @@ class Translator:
             return self._translate_batch_once(batch, title, context, extra)
         except PartialBatch as exc:
             # 已拿到部分译文，只补译缺失的，不重译整批
-            print(f"    输出不完整，补译缺失的 {len(exc.missing)} 条", flush=True)
+            log_mod.log(f"    输出不完整，补译缺失的 {len(exc.missing)} 条")
             missing_cues = [batch[i] for i in exc.missing]
             filled = self._translate_batch(missing_cues, title, context, extra)
             for idx, text in zip(exc.missing, filled, strict=True):
@@ -294,9 +297,8 @@ class Translator:
                     f"单条字幕仍无法在模型限制内完成：{exc}"
                 ) from exc
             mid = len(batch) // 2
-            print(
-                f"    批量超出模型限制，拆成 {mid}+{len(batch) - mid} 两批重试",
-                flush=True,
+            log_mod.log(
+                f"    批量超出模型限制，拆成 {mid}+{len(batch) - mid} 两批重试"
             )
             left = self._translate_batch(batch[:mid], title, context, extra)
             right = self._translate_batch(batch[mid:], title, context + batch[:mid], extra)
@@ -307,9 +309,8 @@ class Translator:
             if len(batch) <= MIN_SPLIT_SIZE:
                 raise
             mid = len(batch) // 2
-            print(
-                f"    输出无法解析，拆成 {mid}+{len(batch) - mid} 两批重试",
-                flush=True,
+            log_mod.log(
+                f"    输出无法解析，拆成 {mid}+{len(batch) - mid} 两批重试"
             )
             left = self._translate_batch(batch[:mid], title, context, extra)
             right = self._translate_batch(batch[mid:], title, context + batch[:mid], extra)
@@ -397,7 +398,7 @@ class Translator:
         for index, start in enumerate(range(0, len(cues), size), start=1):
             batch = cues[start : start + size]
             context = cues[max(0, start - ctx) : start]
-            print(f"  翻译批次 {index}/{total}（{len(batch)} 条）", flush=True)
+            log_mod.log(f"  翻译批次 {index}/{total}（{len(batch)} 条）")
             texts = self._translate_batch(batch, title, context)
             for cue, text in zip(batch, texts, strict=True):
                 translated.append(Cue(cue.start, cue.end, wrap_zh(text)))
@@ -414,9 +415,8 @@ class Translator:
             return
         indexes = sorted({i for i, _ in strays})
         words = sorted({w for _, w in strays})
-        print(
-            f"  发现未授权英文词 {', '.join(words)}，重译 {len(indexes)} 条",
-            flush=True,
+        log_mod.log(
+            f"  发现未授权英文词 {', '.join(words)}，重译 {len(indexes)} 条"
         )
         extra = (
             "上一轮译文里出现了不该保留的英文词："

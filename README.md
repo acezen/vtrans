@@ -4,6 +4,9 @@
 
 ```bash
 vtrans run "https://www.youtube.com/watch?v=xxxxxxxxxxx"
+
+# 一次传多个，并行跑
+vtrans run URL1 URL2 URL3
 ```
 
 ## 流程
@@ -18,6 +21,7 @@ vtrans run "https://www.youtube.com/watch?v=xxxxxxxxxxx"
 - **滚动字幕还原**：缓冲区累积，消除自动字幕的重复片段
 - **领域档案**：术语、ASR 修正、风格、分区抽成 JSON
 - **全自动闭环**：投稿后同进程轮询审核并推字幕，推完即退出
+- **多视频并行**：一次传多个地址各跑一条流水线，单个失败不影响其它
 
 ## 依赖
 
@@ -47,12 +51,26 @@ vtrans check               # 校验登录态
 
 | 命令 | 作用 |
 |---|---|
-| `vtrans run URL` | 全流程；也接受裸 video_id；`--dry-run` 不真投稿，`--profile` 指定档案 |
+| `vtrans run URL...` | 全流程，可传多个并行；也接受裸 video_id；`--dry-run` 不真投稿，`--profile` 指定档案，`-j N` 指定并发 |
 | `vtrans status` / `log ID` | 任务列表 / 单个任务的事件流 |
-| `vtrans resume ID --wait` | 投稿后中断：接着盯审核并推字幕 |
+| `vtrans resume [ID...] --wait` | 投稿后中断：接着盯审核并推字幕，多个 ID 并行 |
 | `vtrans retry ID` | 失败后回退到最早缺失阶段 |
 
 `run` 阻塞到字幕推送完成，长任务建议 `nohup ... &`；设 `VTRANS_AUTO_FOLLOW=0` 则在投稿后退出。
+
+## 并行
+
+多个地址会各起一个线程跑自己的流水线，下载互不排队；但下游有两种共享资源，
+默认都收着用：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `VTRANS_JOBS` | 3 | 同时跑几个视频，`-j/--jobs` 可临时覆盖 |
+| `VTRANS_LLM_CONCURRENCY` | 2 | LLM 并发上限，再高会一直在 429 退避里空转 |
+| `VTRANS_PLATFORM_CONCURRENCY` | 1 | B 站接口并发，投稿/查审核/推字幕共用登录态，连发几次就吃 412 |
+
+同一地址传两次只跑一遍；某条失败时状态表记 `failed`，其余继续，最后按输入顺序
+打一张汇总表，有失败则退出码非 0。
 
 ## 领域档案
 
@@ -92,6 +110,12 @@ vtrans check               # 校验登录态
 ## 使用须知
 
 只自动化技术流程，不改变版权归属。转载需授权，投稿应选「转载」并注明出处（默认 `copyright=2`）。因使用本项目产生的纠纷由使用者承担。
+
+## 开发
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v   # 并行编排的桩测，不碰网络
+```
 
 ## License
 
