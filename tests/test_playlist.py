@@ -16,7 +16,7 @@ from vtrans import playlist as pl_mod
 from vtrans import publish as pub
 from vtrans.config import Config
 from vtrans.domain import DomainProfile
-from vtrans.state import State, Store
+from vtrans.state import CollectionState, State, Store
 
 
 class PlaylistUrlTest(unittest.TestCase):
@@ -104,7 +104,9 @@ class CollectionPublishTest(unittest.TestCase):
         cfg.ensure_dirs()
         store = Store(cfg.db_path)
         store.create_collection("PLx", "https://youtube.com/playlist?list=PLx")
-        store.advance_collection("PLx", State.PENDING, "seed", title="测试列表")
+        store.advance_collection(
+            "PLx", CollectionState.PENDING, "seed", title="测试列表"
+        )
         for index, vid in enumerate(("aaaaaaa1111", "bbbbbbb2222"), start=1):
             d = cfg.job_dir(vid)
             (d / f"{vid}.mp4").write_bytes(b"stub")
@@ -161,7 +163,7 @@ class CollectionPublishTest(unittest.TestCase):
             self.assertIn("共 2 P", captured["kw"]["title"])
             self.assertEqual(captured["kw"]["source"], fake.url)
             self.assertEqual(result.bvid, "BV1MULTIPART")
-            self.assertEqual(result.state, State.PUBLISHED)
+            self.assertEqual(result.state, CollectionState.PUBLISHED)
 
     def test_failed_part_does_not_block_others(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -208,7 +210,56 @@ class CollectionPublishTest(unittest.TestCase):
 
             self.assertEqual(len(result.done_parts), 1)
             self.assertEqual(len(result.failed_parts), 1)
-            # 只投成功的那一集，不因为一集失败就整单放弃
+            # 默认 require_all：没齐就不投，一个 upload 都不该发生
+            self.assertNotIn("paths", captured)
+            self.assertIsNone(result.bvid)
+            self.assertEqual(result.state, CollectionState.PREPARING)
+
+    def test_require_all_false_publishes_ready_parts(self) -> None:
+        """显式关掉闸门时才允许投部分分 P。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self._seed(home)
+            cfg = Config(home=home)
+            fake = pl_mod.Playlist(
+                playlist_id="PLx",
+                title="测试列表",
+                uploader="Chan",
+                entries=[
+                    pl_mod.PlaylistEntry("aaaaaaa1111", "A", "https://youtu.be/a", 1),
+                    pl_mod.PlaylistEntry("ccccccc3333", "C", "https://youtu.be/c", 2),
+                ],
+            )
+            store = Store(cfg.db_path)
+            store.create_part("PLx", 2, "ccccccc3333", "https://youtu.be/c")
+            store.close()
+
+            captured: dict = {}
+
+            def fake_upload(config, paths, **kw):
+                captured["paths"] = list(paths)
+                return "BV1PARTIAL"
+
+            real_run = coll_mod._run_to_translated
+
+            def fail_for_missing(pipeline, store, entry):
+                if entry.video_id == "ccccccc3333":
+                    raise RuntimeError("下载失败：桩")
+                return real_run(pipeline, store, entry)
+
+            with (
+                mock.patch.object(coll_mod.playlist_mod, "expand", return_value=fake),
+                mock.patch.object(coll_mod.publish_mod, "upload", fake_upload),
+                mock.patch.object(coll_mod, "_run_to_translated", fail_for_missing),
+            ):
+                result = coll_mod.run_collection(
+                    cfg,
+                    DomainProfile.default(),
+                    "https://youtube.com/playlist?list=PLx",
+                    dry_run=True,
+                    require_all=False,
+                )
+
             self.assertEqual(len(captured["paths"]), 1)
             self.assertEqual(result.bvid, "BV1PARTIAL")
 
@@ -237,7 +288,9 @@ class CollectionResumeTest(unittest.TestCase):
                 )
                 store.create_part("PLr", index, vid, f"https://youtu.be/{vid}")
                 store.advance(vid, State.PUBLISHED, "seed", bvid="BV1RESUME")
-            store.advance_collection("PLr", State.PUBLISHED, "已投稿", bvid="BV1RESUME")
+            store.advance_collection(
+                "PLr", CollectionState.PUBLISHED, "已投稿", bvid="BV1RESUME"
+            )
             store.close()
 
             pushed: list[tuple[int | None, list[str]]] = []
@@ -264,7 +317,7 @@ class CollectionResumeTest(unittest.TestCase):
 
             # 两个分 P 各推一次，各用自己的 cid，都是中英双轨
             self.assertEqual(pushed, [(9001, ["zh", "en"]), (9002, ["zh", "en"])])
-            self.assertEqual(results[0].state, State.DONE)
+            self.assertEqual(results[0].state, CollectionState.DONE)
 
             store = Store(cfg.db_path)
             try:
@@ -283,7 +336,9 @@ class CollectionResumeTest(unittest.TestCase):
             store.create_collection("PLd", "https://youtube.com/playlist?list=PLd")
             store.create_part("PLd", 1, "done0000001", "https://youtu.be/d1")
             store.advance("done0000001", State.DONE, "已完成")
-            store.advance_collection("PLd", State.PUBLISHED, "已投稿", bvid="BV1DONE")
+            store.advance_collection(
+                "PLd", CollectionState.PUBLISHED, "已投稿", bvid="BV1DONE"
+            )
             store.close()
 
             pushed: list = []
@@ -308,3 +363,178 @@ class CollectionResumeTest(unittest.TestCase):
 
             # 已完成的分 P 不该再推一遍（B 站会返回 79001）
             self.assertEqual(pushed, [])
+
+
+class CollectionAsTaskTest(unittest.TestCase):
+    """整个播放列表是一个任务，不是一个视频一个任务。"""
+
+    def _cfg(self, tmp: str) -> Config:
+        cfg = Config(home=Path(tmp))
+        cfg.ensure_dirs()
+        return cfg
+
+    def _fake_playlist(self, count: int) -> pl_mod.Playlist:
+        entries = [
+            pl_mod.PlaylistEntry(f"vid{i:08d}", f"标题{i}", f"https://youtu.be/v{i}", i)
+            for i in range(1, count + 1)
+        ]
+        return pl_mod.Playlist("PLtask", "任务测试", "Chan", entries)
+
+    def _prepare_stub(self, cfg: Config, succeed: int):
+        def fake_prepare(config, profile, store, playlist, *, jobs):
+            out = []
+            for e in playlist.entries:
+                ok = e.index <= succeed
+                d = cfg.job_dir(e.video_id)
+                if ok:
+                    (d / f"{e.video_id}.mp4").write_bytes(b"stub")
+                    (d / "cover.jpg").write_bytes(b"c")
+                    (d / "meta.json").write_text(
+                        json.dumps({"video_path": str(d / f"{e.video_id}.mp4")}),
+                        encoding="utf-8",
+                    )
+                    (d / "meta_zh.json").write_text(
+                        json.dumps({"title": f"【中英双字幕】第{e.index}集", "desc": "d"}),
+                        encoding="utf-8",
+                    )
+                # 真实实现会把状态落库，桩也要照做，否则进度与状态不一致
+                store.create_part("PLtask", e.index, e.video_id, e.url)
+                if ok:
+                    store.advance(e.video_id, State.TRANSLATED, "桩：就绪")
+                else:
+                    store.fail(e.video_id, "桩：失败")
+                out.append(
+                    coll_mod.PartOutcome(
+                        video_id=e.video_id,
+                        part_index=e.index,
+                        title=f"P{e.index} 第{e.index}集",
+                        ok=ok,
+                        error=None if ok else "桩：失败",
+                        job_dir=d,
+                        video_path=d / f"{e.video_id}.mp4" if ok else None,
+                    )
+                )
+            return out
+
+        return fake_prepare
+
+    def test_collection_id_is_the_task_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg(tmp)
+            fake = self._fake_playlist(3)
+            with (
+                mock.patch.object(coll_mod.playlist_mod, "expand", return_value=fake),
+                mock.patch.object(coll_mod, "_prepare_parts", self._prepare_stub(cfg, 3)),
+                mock.patch.object(
+                    coll_mod.publish_mod, "upload", lambda *a, **k: "BV1TASK"
+                ),
+            ):
+                result = coll_mod.run_collection(
+                    cfg, DomainProfile.default(), fake.url, dry_run=True
+                )
+            # 任务 ID 是播放列表 ID，不是任何 video_id
+            self.assertEqual(result.collection_id, "PLtask")
+            self.assertNotIn(result.collection_id, [p.video_id for p in result.parts])
+
+    def test_gate_blocks_publish_until_all_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg(tmp)
+            fake = self._fake_playlist(4)
+            called: list = []
+            with (
+                mock.patch.object(coll_mod.playlist_mod, "expand", return_value=fake),
+                mock.patch.object(coll_mod, "_prepare_parts", self._prepare_stub(cfg, 2)),
+                mock.patch.object(
+                    coll_mod.publish_mod,
+                    "upload",
+                    lambda *a, **k: called.append(1) or "BV1NOPE",
+                ),
+            ):
+                result = coll_mod.run_collection(
+                    cfg, DomainProfile.default(), fake.url, dry_run=True
+                )
+            self.assertEqual(result.state, CollectionState.PREPARING)
+            self.assertEqual(called, [], "没齐就不该投稿")
+            self.assertIsNone(result.bvid)
+            # 进度落库，status 能显示 2/4
+            store = Store(cfg.db_path)
+            try:
+                c = store.get_collection("PLtask")
+                self.assertEqual((c.total, c.ready, c.failed), (4, 2, 2))
+                self.assertEqual(c.progress, "2/4")
+            finally:
+                store.close()
+
+    def test_rerun_skips_already_prepared_parts(self) -> None:
+        """重跑不该把译好的打回 pending。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg(tmp)
+            fake = self._fake_playlist(2)
+            store = Store(cfg.db_path)
+            store.create_collection("PLtask", fake.url)
+            store.create_part("PLtask", 1, "vid00000001", "https://youtu.be/v1")
+            store.advance("vid00000001", State.TRANSLATED, "已译")
+            store.close()
+
+            with mock.patch.object(
+                coll_mod.playlist_mod, "expand", return_value=fake
+            ):
+                coll_mod._ensure_collection(Store(cfg.db_path), fake)
+
+            store = Store(cfg.db_path)
+            try:
+                job = store.get("vid00000001")
+                self.assertEqual(job.state, State.TRANSLATED)
+                self.assertEqual(job.collection_id, "PLtask")
+            finally:
+                store.close()
+
+    def test_retry_resets_only_failed_parts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg(tmp)
+            store = Store(cfg.db_path)
+            store.create_collection("PLr", "https://youtube.com/playlist?list=PLr")
+            store.create_part("PLr", 1, "good0000001", "https://youtu.be/g")
+            store.advance("good0000001", State.TRANSLATED, "已译")
+            store.create_part("PLr", 2, "bad00000002", "https://youtu.be/b")
+            store.fail("bad00000002", "下载失败")
+            store.advance_collection("PLr", CollectionState.PREPARING, "有失败")
+
+            target = coll_mod.retry_collection(store, "PLr")
+
+            self.assertEqual(target, CollectionState.PREPARING)
+            self.assertEqual(store.get("good0000001").state, State.TRANSLATED)
+            self.assertEqual(store.get("bad00000002").state, State.PENDING)
+            store.close()
+
+    def test_retry_leaves_published_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg(tmp)
+            store = Store(cfg.db_path)
+            store.create_collection("PLp", "https://youtube.com/playlist?list=PLp")
+            store.advance_collection(
+                "PLp", CollectionState.PUBLISHED, "已投稿", bvid="BV1KEEP"
+            )
+            # 已投稿的集合不能回退，否则会重复投稿
+            self.assertEqual(
+                coll_mod.retry_collection(store, "PLp"), CollectionState.PUBLISHED
+            )
+            store.close()
+
+    def test_resume_many_ignores_collection_parts(self) -> None:
+        """集合的分 P 不能被子任务的 resume 抓走。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg(tmp)
+            store = Store(cfg.db_path)
+            store.create_collection("PLc", "https://youtube.com/playlist?list=PLc")
+            store.create_part("PLc", 1, "part0000001", "https://youtu.be/p")
+            store.advance("part0000001", State.PUBLISHED, "已投稿", bvid="BV1P")
+            store.close()
+
+            from vtrans import runner as runner_mod
+
+            with mock.patch.object(
+                runner_mod.Pipeline, "resume", lambda *a, **k: []
+            ):
+                results = runner_mod.resume_many(cfg, None, None, jobs=2)
+            self.assertEqual(results, [], "分 P 不该被当成独立任务推进")

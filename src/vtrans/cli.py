@@ -13,7 +13,7 @@ from . import runner
 from .config import Config
 from .domain import DomainProfile
 from .pipeline import Pipeline, PipelineError
-from .state import State
+from .state import CollectionState, State
 
 app = typer.Typer(help="YouTube 视频下载、字幕翻译、B 站自动投稿", no_args_is_help=True)
 
@@ -47,6 +47,11 @@ def run(
         "--multi-part",
         help="播放列表投成一个多 P 稿件；不加则每集单独投稿",
     ),
+    allow_partial: bool = typer.Option(
+        False,
+        "--allow-partial",
+        help="多 P 模式下允许用已就绪的分 P 先投，不等全部就绪",
+    ),
 ) -> None:
     """下载 → 规整字幕 → 翻译 → 投稿 → 盯审核推字幕（可用 VTRANS_AUTO_FOLLOW=0 关掉）。
 
@@ -77,7 +82,14 @@ def run(
             )
             urls = [e.url for e in expanded.entries]
         else:
-            _run_collection(config, domain, url, dry_run=dry_run, jobs=jobs or None)
+            _run_collection(
+                config,
+                domain,
+                url,
+                dry_run=dry_run,
+                jobs=jobs or None,
+                require_all=not allow_partial,
+            )
             return
 
     results = runner.run_many(
@@ -109,17 +121,24 @@ def _run_collection(
     *,
     dry_run: bool,
     jobs: int | None,
+    require_all: bool = True,
 ) -> None:
     """把一个播放列表投成一个多 P 稿件，并打印分 P 汇总。"""
     try:
         result = collection.run_collection(
-            config, domain, url, dry_run=dry_run, jobs=jobs
+            config,
+            domain,
+            url,
+            dry_run=dry_run,
+            jobs=jobs,
+            require_all=require_all,
         )
     except (PipelineError, playlist_mod.PlaylistError) as exc:
         typer.echo(f"播放列表处理失败：{exc}", err=True)
         raise typer.Exit(1) from exc
 
     typer.echo("")
+    typer.echo(f"任务 {result.collection_id}  {result.state}")
     typer.echo(f"播放列表《{result.playlist_title}》共 {len(result.parts)} P")
     for part in result.parts:
         if part.ok:
@@ -131,20 +150,23 @@ def _run_collection(
 
     if result.bvid:
         typer.echo(f"\n稿件：https://www.bilibili.com/video/{result.bvid}")
+
+    # 准备阶段没齐：这是预期内的暂停，不是错误，提示怎么续跑
+    if result.state == CollectionState.PREPARING and result.failed_parts:
+        typer.echo("")
+        typer.echo("已暂停投稿：等所有分 P 就绪才一次性投放。")
+        typer.echo("修好后重跑同一命令即可，已完成的分 P 不会重做：")
+        typer.echo(f"  vtrans run {url} --multi-part")
+        raise typer.Exit(1)
+
     if result.error:
         typer.echo(f"集合状态：{result.state}  {result.error}", err=True)
         raise typer.Exit(1)
 
-    failed = result.failed_parts
-    if failed:
-        typer.echo("")
-        typer.echo("以下分 P 未投进本稿件，修复后可用 append 追加：")
-        for part in failed:
-            typer.echo(f"  P{part.part_index} {part.video_id}")
-        raise typer.Exit(1)
-
-    if result.state == State.PUBLISHED:
-        typer.echo("审核未通过，稍后执行 `vtrans resume` 继续推送字幕")
+    if result.state == CollectionState.PUBLISHED:
+        typer.echo(
+            f"审核未通过，稍后执行 `vtrans resume {result.collection_id}` 继续推送字幕"
+        )
 
 
 def _print_summary(results: list[runner.JobResult], dry_run: bool = False) -> None:
@@ -226,22 +248,42 @@ def resume(
 
 @app.command()
 def status(home: Path = typer.Option(None, help="工作目录")) -> None:
-    """查看所有任务状态。"""
+    """查看所有任务状态。一个播放列表算一个任务，只占一行。"""
     pipeline = Pipeline(_config(home))
     try:
+        collections = pipeline.store.list_collections()
         jobs = pipeline.store.list()
-        if not jobs:
+        if not jobs and not collections:
             typer.echo("暂无任务")
             return
-        for job in jobs:
-            line = f"{job.video_id}  {job.state:<16}"
-            if job.bvid:
-                line += f"  {job.bvid}"
-            if job.title:
-                line += f"  {job.title}"
-            if job.error:
-                line += f"  [错误] {job.error}"
-            typer.echo(line)
+
+        if collections:
+            typer.echo("播放列表任务（多 P）：")
+            for item in collections:
+                line = f"  {item.collection_id}  {item.state:<16}"
+                if item.progress:
+                    line += f"  {item.progress:<7}"
+                if item.bvid:
+                    line += f"  {item.bvid}"
+                if item.title:
+                    line += f"  {item.title}"
+                if item.error:
+                    line += f"  [错误] {item.error}"
+                typer.echo(line)
+            typer.echo("")
+
+        singles = [j for j in jobs if not j.collection_id]
+        if singles:
+            typer.echo("单视频任务：")
+            for job in singles:
+                line = f"  {job.video_id}  {job.state:<16}"
+                if job.bvid:
+                    line += f"  {job.bvid}"
+                if job.title:
+                    line += f"  {job.title}"
+                if job.error:
+                    line += f"  [错误] {job.error}"
+                typer.echo(line)
     finally:
         pipeline.close()
 
@@ -251,7 +293,7 @@ def log(
     video_id: str = typer.Argument(..., help="视频 ID"),
     home: Path = typer.Option(None, help="工作目录"),
 ) -> None:
-    """查看单个任务的状态变更记录。"""
+    """查看单个任务的变更记录。传集合 ID 看整组，传 video_id 看某一集。"""
     pipeline = Pipeline(_config(home))
     try:
         for row in pipeline.store.events(video_id):
@@ -265,12 +307,34 @@ def retry(
     video_id: str = typer.Argument(..., help="视频 ID"),
     home: Path = typer.Option(None, help="工作目录"),
 ) -> None:
-    """把失败任务回退到最早缺失的阶段，不重复已完成的工作。"""
+    """把失败任务回退到最早缺失的阶段，不重复已完成的工作。
+
+    也接受播放列表 ID：只重置失败的分 P，已就绪的不会重做。
+    """
     pipeline = Pipeline(_config(home))
     try:
+        if pipeline.store.get_collection(video_id) is not None:
+            try:
+                target = collection.retry_collection(pipeline.store, video_id)
+            except PipelineError as exc:
+                typer.echo(str(exc), err=True)
+                raise typer.Exit(1) from exc
+            typer.echo(
+                f"集合 {video_id} 已回退到 {target.value}，"
+                f"执行 `vtrans run <playlist-url> --multi-part` 继续"
+            )
+            return
+
         job = pipeline.store.get(video_id)
         if job is None:
             typer.echo(f"任务不存在：{video_id}", err=True)
+            raise typer.Exit(1)
+        if job.collection_id:
+            typer.echo(
+                f"{video_id} 是集合 {job.collection_id} 的分 P，"
+                f"请对集合执行 retry",
+                err=True,
+            )
             raise typer.Exit(1)
         target = _earliest_missing_stage(pipeline, video_id)
         pipeline.store.advance(video_id, target, f"手动重试（回退到 {target.value}）")

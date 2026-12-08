@@ -30,6 +30,22 @@ class State(StrEnum):
     FAILED = "failed"
 
 
+class CollectionState(StrEnum):
+    """集合（一个播放列表 = 一个任务）的状态。
+
+    和单视频的 `State` 分开：单视频是「一个稿件一个任务」，集合是
+    「一个稿件多个分 P」，中间多了「准备中」和「就绪」两个阶段——
+    这正是「等所有文件 ready 再一次性投放」的落点。
+    """
+
+    PENDING = "pending"      # 已展开，分 P 已登记
+    PREPARING = "preparing"  # 各分 P 下载/翻译中
+    READY = "ready"          # 全部分 P 就绪，待投稿
+    PUBLISHED = "published"  # 已投稿，等审核
+    DONE = "done"            # 字幕已推完
+    FAILED = "failed"
+
+
 # 阶段推进顺序；resume 时据此决定下一步
 ORDER = [
     State.PENDING,
@@ -63,6 +79,9 @@ CREATE TABLE IF NOT EXISTS collections (
     state         TEXT NOT NULL,
     bvid          TEXT,
     error         TEXT,
+    total         INTEGER DEFAULT 0,
+    ready         INTEGER DEFAULT 0,
+    failed        INTEGER DEFAULT 0,
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
@@ -113,19 +132,33 @@ class Job:
 
 @dataclass
 class Collection:
+    """一个播放列表任务。`collection_id` 就是它的任务 ID。"""
+
     collection_id: str
     source_url: str
-    state: State
+    state: CollectionState
     title: str | None = None
     bvid: str | None = None
     error: str | None = None
+    # 进度由 Store.collection_progress 从分 P 实际状态算出后填入，
+    # 不从表里读缓存列。
+    total: int = 0
+    ready: int = 0
+    failed: int = 0
+
+    @property
+    def progress(self) -> str:
+        """`3/16` 这样的进度文案；没有分 P 时给空串。"""
+        if not self.total:
+            return ""
+        return f"{self.ready}/{self.total}"
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Collection:
         return cls(
             collection_id=row["collection_id"],
             source_url=row["source_url"],
-            state=State(row["state"]),
+            state=CollectionState(row["state"]),
             title=row["title"],
             bvid=row["bvid"],
             error=row["error"],
@@ -163,6 +196,26 @@ class Store:
         ):
             if name not in columns:
                 self.conn.execute(ddl)
+
+        # 集合表的进度列。老库里的集合状态还是 State 的取值，
+        # 这里顺手把 'translated' 之类不可能出现的值归到 pending。
+        ccolumns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(collections)")
+        }
+        for name, ddl in (
+            ("total", "ALTER TABLE collections ADD COLUMN total INTEGER DEFAULT 0"),
+            ("ready", "ALTER TABLE collections ADD COLUMN ready INTEGER DEFAULT 0"),
+            ("failed", "ALTER TABLE collections ADD COLUMN failed INTEGER DEFAULT 0"),
+        ):
+            if name not in ccolumns:
+                self.conn.execute(ddl)
+        valid = {s.value for s in CollectionState}
+        for row in self.conn.execute("SELECT collection_id, state FROM collections"):
+            if row["state"] not in valid:
+                self.conn.execute(
+                    "UPDATE collections SET state=? WHERE collection_id=?",
+                    (CollectionState.PENDING.value, row["collection_id"]),
+                )
 
     # ---------- 任务 ----------
 
@@ -227,6 +280,31 @@ class Store:
                 "SELECT * FROM jobs ORDER BY created_at DESC"
             ).fetchall()
         return [Job.from_row(r) for r in rows]
+
+    def collection_progress(self, collection_id: str) -> tuple[int, int, int]:
+        """(总数, 就绪数, 失败数)，从分 P 的实际状态算。
+
+        不信 collections 表里的缓存列：中断、外部改动都会让缓存失真，
+        而分 P 状态是唯一真相。
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT state FROM jobs WHERE collection_id=?", (collection_id,)
+            ).fetchall()
+        states = [State(r["state"]) for r in rows]
+        ready = sum(
+            1
+            for st in states
+            if st
+            in (
+                State.TRANSLATED,
+                State.PUBLISHED,
+                State.SUBTITLE_PUSHED,
+                State.DONE,
+            )
+        )
+        failed = sum(1 for st in states if st == State.FAILED)
+        return len(states), ready, failed
 
     def parts(self, collection_id: str) -> list[Job]:
         """按分 P 顺序取集合成员。"""
@@ -308,22 +386,34 @@ class Store:
             row = self.conn.execute(
                 "SELECT * FROM collections WHERE collection_id=?", (collection_id,)
             ).fetchone()
-        return Collection.from_row(row) if row else None
+        if row is None:
+            return None
+        return self._with_progress(Collection.from_row(row))
 
     def list_collections(self) -> list[Collection]:
         with self._lock:
             rows = self.conn.execute(
                 "SELECT * FROM collections ORDER BY created_at DESC"
             ).fetchall()
-        return [Collection.from_row(r) for r in rows]
+        return [self._with_progress(Collection.from_row(r)) for r in rows]
+
+    def _with_progress(self, collection: Collection) -> Collection:
+        """填上从分 P 实际状态算出的进度。"""
+        total, ready, failed = self.collection_progress(collection.collection_id)
+        collection.total, collection.ready, collection.failed = total, ready, failed
+        return collection
 
     def advance_collection(
-        self, collection_id: str, state: State, note: str = "", **fields: object
+        self,
+        collection_id: str,
+        state: CollectionState,
+        note: str = "",
+        **fields: object,
     ) -> None:
         now = _now()
         assignments = ["state=?", "updated_at=?", "error=NULL"]
         values: list[object] = [state.value, now]
-        for key in ("title", "bvid"):
+        for key in ("title", "bvid", "total", "ready", "failed"):
             if key in fields:
                 assignments.append(f"{key}=?")
                 values.append(fields[key])
@@ -347,7 +437,7 @@ class Store:
             self.conn.execute(
                 "UPDATE collections SET state=?, error=?, updated_at=?"
                 " WHERE collection_id=?",
-                (State.FAILED.value, error, now, collection_id),
+                (CollectionState.FAILED.value, error, now, collection_id),
             )
             self.conn.execute(
                 "INSERT INTO events (video_id, state, note, created_at) VALUES (?, ?, ?, ?)",

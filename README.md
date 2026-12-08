@@ -55,10 +55,10 @@ vtrans check               # 校验登录态
 
 | 命令 | 作用 |
 |---|---|
-| `vtrans run URL...` | 全流程，可传多个并行；也接受裸 video_id 与播放列表；`--dry-run` 不真投稿，`--profile` 指定档案，`-j N` 指定并发，`--multi-part` 合成多 P 稿件 |
+| `vtrans run URL...` | 全流程，可传多个并行；也接受裸 video_id 与播放列表；`--dry-run` 不真投稿，`--profile` 指定档案，`-j N` 指定并发，`--multi-part` 合成多 P 稿件，`--allow-partial` 允许部分分 P 先投 |
 | `vtrans status` / `log ID` | 任务列表 / 单个任务的事件流 |
 | `vtrans resume [ID...] --wait` | 投稿后中断：接着盯审核并推字幕；多个 ID 并行，集合按分 P 逐个推 |
-| `vtrans retry ID` | 失败后回退到最早缺失阶段 |
+| `vtrans retry ID` | 失败后回退到最早缺失阶段；传播放列表 ID 则只重置失败的分 P |
 
 `run` 阻塞到字幕推送完成，长任务建议 `nohup ... &`；设 `VTRANS_AUTO_FOLLOW=0` 则在投稿后退出。
 
@@ -88,9 +88,30 @@ vtrans run "https://youtube.com/playlist?list=XXXX"
 vtrans run "https://youtube.com/playlist?list=XXXX" --multi-part
 ```
 
-多 P 模式分三段：**并行准备**（各集下载/翻译，失败只影响那一集）→ **一次投稿**
-（所有成功的集交给一次 `biliup upload`，一个稿件多个分 P）→ **逐 P 推字幕**
-（每个分 P 有自己的 cid，字幕按分 P 绑定）。
+多 P 模式下**整个播放列表是一个任务**，任务 ID 就是播放列表 ID（`PLoxfqGRSN_...`），
+不是 16 个 video_id —— `vtrans status` 里只占一行：
+
+```
+播放列表任务（多 P）：
+  PLoxfqGRSN_tFiHzQ7j7hCzBr035OAf1l7  preparing  10/16  Shoulder Training & Rehab for Climbers
+```
+
+状态机中间有一道硬闸门：
+
+```
+pending → preparing → ready → published → done
+              ↑ 全部就绪才过这道门
+```
+
+- **preparing**：各分 P 并行下载/翻译，失败只影响那一集，集合停在这里
+- **ready**：全部译完，才允许投稿 —— 这就是「等所有文件 ready 再一次性投放」
+- **published → done**：一次 `biliup upload` 带全部文件，审核后逐 P 推字幕
+
+闸门是必需的：多 P 投稿只有「一次请求带全部文件」这一种语义，中途投了就没法
+补（`append` 是另一个稿件）。所以宁可等齐。
+
+任一分 P 没准备好时不投稿，打印已暂停并提示重跑同一命令 —— 已完成的分 P
+不会重下、不会重译。确实想先投一部分时加 `--allow-partial`。
 
 分 P 标题由上传文件名决定 —— biliup 的 `Video.title` 不传值，B 站按文件名回填。
 所以投稿前会在 `work/<collection_id>/parts/` 下建一批名字正确的**符号链接**

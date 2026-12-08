@@ -179,12 +179,21 @@ def resume_many(
                 job = store.get(video_id)
                 if job is None:
                     raise PipelineError(f"任务不存在：{video_id}")
+                if job.collection_id:
+                    # 分 P 不能单独推：其它分 P 会漏掉，且 cid 由集合统一分配
+                    raise PipelineError(
+                        f"{video_id} 是集合 {job.collection_id} 的分 P，"
+                        f"请用 `vtrans resume {job.collection_id}` 推进整个集合"
+                    )
                 targets.append(job)
         else:
+            # 集合的分 P 由 collection.resume_collections 统一推进：它要按分 P
+            # 对 cid，单独推某一个分 P 会漏掉其它分 P，也可能推到错的 cid。
             targets = [
                 j
                 for j in store.list()
                 if j.state in (State.PUBLISHED, State.SUBTITLE_PUSHED)
+                and not j.collection_id
             ]
         if not targets:
             return []

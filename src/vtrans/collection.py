@@ -1,18 +1,23 @@
-"""播放列表 → 一个多 P 稿件。
+"""播放列表 → 一个多 P 稿件，**整个列表是一个任务**。
 
-普通 `run` 是「一个视频 → 一个稿件」，这里是「一个播放列表 → 一个稿件多个
-分 P」。分两段：
+任务 ID 就是播放列表 ID（`PLoxfqGRSN_...`），不是 16 个 video_id。分 P 是
+这个任务的内部明细，`vtrans status` 里只占一行。
 
-1. **准备阶段**（可并行）：每个视频各自下载、规整字幕、翻译，产物落在各自
-   的 work/<video_id>/ 里。这一段和单视频流程完全一样，失败只影响那一集。
-2. **投稿阶段**（串行）：把所有成功的集按播放列表顺序交给一次 biliup upload，
-   一个稿件下多个分 P。然后等审核，再按分 P 逐个推字幕。
+三段式，中间有一道硬闸门：
 
-为什么投稿必须串行且一次性提交：biliup 的多 P 投稿是「一次请求带上所有文件」，
-没有逐个追加的语义。分两次投就是两个稿件，不是多 P。
+    pending ──展开──> preparing ──全部就绪──> ready ──一次投稿──> published ──> done
 
-分 P 标题：B 站从上传文件名取，所以投稿前用 `publish.stage_parts` 造一批
-名字正确的符号链接。
+- **preparing**：各分 P 并行下载/翻译。这一段可以失败、可以重跑，
+  集合停在这里，绝不投稿。
+- **ready**：所有分 P 都译完了。**只有到达这里才投稿**——「等所有文件
+  ready 再一次性投放」。
+- **published → done**：一次 `biliup upload` 带全部文件，审核后逐 P 推字幕。
+
+为什么要有 ready 这道闸门：多 P 投稿只有「一次请求带全部文件」这一种语义，
+中途投了就没法补（只能 append，那是另一个稿件）。所以宁可等齐。
+
+失败处理：某些分 P 准备失败时，集合停在 preparing 并记录失败清单，不投稿。
+修好后重跑同一个命令即可，已成功的不重下不重译。
 """
 
 from __future__ import annotations
@@ -28,13 +33,13 @@ from .bili import BiliClient
 from .config import LAN_EN, LAN_ZH, Config
 from .domain import DomainProfile
 from .pipeline import Pipeline, PipelineError
-from .state import Collection, Job, State, Store
+from .state import Collection, CollectionState, Job, State, Store
 from .translate import Translator
 
 
 @dataclass
 class PartOutcome:
-    """一集的处理结果。"""
+    """一个分 P 的处理结果。"""
 
     video_id: str
     part_index: int
@@ -47,10 +52,12 @@ class PartOutcome:
 
 @dataclass
 class CollectionResult:
+    """整个播放列表任务的结果。"""
+
     collection_id: str
     playlist_title: str
     parts: list[PartOutcome] = field(default_factory=list)
-    state: State | None = None
+    state: CollectionState | None = None
     bvid: str | None = None
     error: str | None = None
 
@@ -75,8 +82,13 @@ def run_collection(
     dry_run: bool = False,
     jobs: int | None = None,
     store: Store | None = None,
+    require_all: bool = True,
 ) -> CollectionResult:
-    """跑完一个播放列表：并行准备各集 → 投一个多 P 稿件 → 逐 P 推字幕。"""
+    """跑一个播放列表任务。
+
+    `require_all=True`（默认）时，任一分 P 失败都不投稿，集合停在 preparing；
+    设 False 则用成功的分 P 先投一版（之后可用 append 补）。
+    """
     config.ensure_dirs()
     config.apply_gates()
 
@@ -87,32 +99,42 @@ def run_collection(
     owns_store = store is None
     store = store or Store(config.db_path)
     try:
-        collection = store.create_collection(playlist.playlist_id, playlist_url)
-        if collection.state == State.DONE:
-            log_mod.log("该播放列表已全部完成，跳过")
+        collection = _ensure_collection(store, playlist)
+        if collection.state == CollectionState.DONE:
+            log_mod.log(f"{collection.collection_id} 已完成，跳过")
             return _result_from_store(store, collection)
-        if collection.state == State.FAILED:
+        if collection.state == CollectionState.FAILED:
             raise PipelineError(
-                f"集合 {collection.collection_id} 处于失败状态，先 retry 再跑"
+                f"集合 {collection.collection_id} 处于失败状态，"
+                f"先 `vtrans retry {collection.collection_id}` 重置"
             )
 
-        # 登记分 P：顺序即播放列表顺序，也就是 B 站上的分 P 顺序
-        for entry in playlist.entries:
-            store.create_part(
-                collection.collection_id, entry.index, entry.video_id, entry.url
-            )
+        # 已投稿的集合只推进字幕，不重投
+        if collection.state in (
+            CollectionState.PUBLISHED,
+            CollectionState.READY,
+        ):
+            if collection.state == CollectionState.PUBLISHED:
+                return _finish_published(config, profile, store, collection, playlist)
+
+        # ---- 准备阶段：各分 P 并行跑到 translated ----
         store.advance_collection(
             collection.collection_id,
-            State.PENDING,
-            f"展开 {len(playlist.entries)} 个视频",
-            title=playlist.title,
+            CollectionState.PREPARING,
+            "开始准备各分 P",
         )
-
-        outcomes = _prepare_parts(
-            config, profile, store, playlist, jobs=jobs
-        )
+        outcomes = _prepare_parts(config, profile, store, playlist, jobs=jobs)
         ready = [o for o in outcomes if o.ok]
         failed = [o for o in outcomes if not o.ok]
+        store.advance_collection(
+            collection.collection_id,
+            CollectionState.PREPARING,
+            f"{len(ready)}/{len(outcomes)} 就绪"
+            + (f"，{len(failed)} 失败" if failed else ""),
+            total=len(outcomes),
+            ready=len(ready),
+            failed=len(failed),
+        )
 
         result = CollectionResult(
             collection_id=collection.collection_id,
@@ -124,33 +146,73 @@ def run_collection(
             message = "所有分 P 都失败了，无法投稿"
             store.fail_collection(collection.collection_id, message)
             result.error = message
-            result.state = State.FAILED
+            result.state = CollectionState.FAILED
+            return result
+
+        # ---- 闸门：等齐才投 ----
+        if failed and require_all:
+            message = (
+                f"{len(failed)} 个分 P 未就绪（"
+                + ", ".join(f"P{o.part_index}" for o in failed)
+                + "），已暂停投稿。修好后重跑同一命令，已完成的分 P 不会重做"
+            )
+            store.advance_collection(
+                collection.collection_id, CollectionState.PREPARING, message
+            )
+            result.error = message
+            result.state = CollectionState.PREPARING
             return result
 
         if failed:
-            # 部分失败：先投能投的，失败的稍后用 append 补
             log_mod.log(
-                f"{len(failed)} 个分 P 准备失败，先投其余 {len(ready)} 个："
+                f"{len(failed)} 个分 P 未就绪，先投其余 {len(ready)} 个："
                 + ", ".join(f"P{o.part_index}" for o in failed)
             )
 
+        # ---- 投稿 ----
+        store.advance_collection(
+            collection.collection_id,
+            CollectionState.READY,
+            f"{len(ready)} 个分 P 全部就绪，准备投稿",
+        )
         result.bvid = _publish_parts(
             config, profile, store, collection, playlist, ready, dry_run=dry_run
         )
         if dry_run:
-            result.state = State.PUBLISHED
+            result.state = CollectionState.PUBLISHED
             return result
 
         collection = store.get_collection(collection.collection_id) or collection
         if config.auto_follow:
-            _follow_collection(config, profile, store, collection, playlist, ready)
-        collection = store.get_collection(collection.collection_id) or collection
-        result.state = collection.state
-        result.error = collection.error
+            result = _finish_published(
+                config, profile, store, collection, playlist, outcomes=outcomes
+            )
+        else:
+            result = _result_from_store(store, collection)
+            result.playlist_title = playlist.title
         return result
     finally:
         if owns_store:
             store.close()
+
+
+def _ensure_collection(
+    store: Store, playlist: playlist_mod.Playlist
+) -> Collection:
+    """建集合并登记分 P，返回最新的集合记录。"""
+    collection = store.create_collection(playlist.playlist_id, playlist.url)
+    if playlist.title and collection.title != playlist.title:
+        store.advance_collection(
+            collection.collection_id,
+            collection.state,
+            "更新标题",
+            title=playlist.title,
+        )
+    for entry in playlist.entries:
+        store.create_part(
+            playlist.playlist_id, entry.index, entry.video_id, entry.url
+        )
+    return store.get_collection(playlist.playlist_id) or collection
 
 
 # ---------- 阶段一：准备各集 ----------
@@ -231,7 +293,12 @@ def _run_to_translated(
     if job is None:
         raise PipelineError(f"分 P {video_id} 未登记")
     # 已翻译过的集直接跳过，重复跑播放列表不重下、不重译
-    if job.state in (State.TRANSLATED, State.PUBLISHED, State.SUBTITLE_PUSHED, State.DONE):
+    if job.state in (
+        State.TRANSLATED,
+        State.PUBLISHED,
+        State.SUBTITLE_PUSHED,
+        State.DONE,
+    ):
         return
 
     steps: tuple[tuple[State, str], ...] = (
@@ -325,7 +392,9 @@ def _publish_parts(
     cover: Path | None = cover_src if cover_src.exists() else None
     if cover is None:
         cover = publish_mod.extract_cover(
-            config, video_paths[0], config.job_dir(collection.collection_id) / "cover.jpg"
+            config,
+            video_paths[0],
+            config.job_dir(collection.collection_id) / "cover.jpg",
         )
 
     log_mod.log(f"投稿多 P 稿件：{len(staged)} P")
@@ -341,16 +410,17 @@ def _publish_parts(
         dry_run=dry_run,
     )
     if dry_run:
-        store.advance_collection(collection.collection_id, State.PUBLISHED, "dry-run")
+        store.advance_collection(
+            collection.collection_id, CollectionState.PUBLISHED, "dry-run"
+        )
         return bvid
 
     store.advance_collection(
         collection.collection_id,
-        State.PUBLISHED,
+        CollectionState.PUBLISHED,
         f"已投稿 {bvid}，{len(staged)} P",
         bvid=bvid,
     )
-    # 分 P 的 cid 要等稿件建好后才能查到，先记 bvid
     for outcome in ready:
         store.advance(
             outcome.video_id, State.PUBLISHED, f"随集合投为 {bvid}", bvid=bvid
@@ -361,50 +431,87 @@ def _publish_parts(
 # ---------- 阶段三：审核与逐 P 推字幕 ----------
 
 
-def _follow_collection(
+def _finish_published(
     config: Config,
     profile: DomainProfile,
     store: Store,
     collection: Collection,
     playlist: playlist_mod.Playlist,
-    ready: list[PartOutcome],
-) -> None:
-    """等审核通过 → 按分 P 逐个推中英双轨字幕。"""
+    *,
+    outcomes: list[PartOutcome] | None = None,
+) -> CollectionResult:
+    """已投稿的集合：等审核 → 按分 P 逐个推字幕 → 收尾。"""
     if not collection.bvid:
-        return
+        result = _result_from_store(store, collection)
+        result.playlist_title = playlist.title
+        return result
+
+    parts = store.parts(collection.collection_id)
+    outcomes = outcomes or [
+        PartOutcome(
+            video_id=job.video_id,
+            part_index=job.part_index or index,
+            title=job.title or job.video_id,
+            ok=job.state != State.FAILED,
+            error=job.error,
+        )
+        for index, job in enumerate(parts, start=1)
+    ]
+
+    pending = [
+        job
+        for job in parts
+        if job.state in (State.PUBLISHED, State.SUBTITLE_PUSHED)
+    ]
+    if not pending:
+        store.advance_collection(
+            collection.collection_id, CollectionState.DONE, "全部字幕已推送"
+        )
+        result = _result_from_store(store, collection)
+        result.playlist_title = playlist.title
+        return result
+
     pipeline = Pipeline(config, profile, store=store)
     try:
-        job = store.get(ready[0].video_id)
-        assert job is not None
-        if not pipeline._await_review(job, wait=True):
+        anchor = store.get(pending[0].video_id)
+        assert anchor is not None
+        if not pipeline._await_review(anchor, wait=True):
             log_mod.log("审核未通过，稍后 `vtrans resume` 继续")
-            return
+            result = _result_from_store(store, collection)
+            result.playlist_title = playlist.title
+            return result
     finally:
         pipeline.close()
 
     with BiliClient(config.cookie_path) as bili:
         bili.check_login()
-        parts = bili.archive_parts(collection.bvid)
-        if len(parts) < len(ready):
+        remote = bili.archive_parts(collection.bvid)
+        if len(remote) < len(parts):
             raise PipelineError(
-                f"稿件只有 {len(parts)} 个分 P，少于预期的 {len(ready)} 个"
+                f"稿件只有 {len(remote)} 个分 P，少于预期的 {len(parts)} 个"
             )
-        for outcome, (aid, cid) in zip(ready, parts, strict=False):
-            job_dir = config.job_dir(outcome.video_id)
+        for index, (aid, cid) in enumerate(remote, start=1):
+            job = next((j for j in parts if j.part_index == index), None)
+            if job is None or job.state not in (
+                State.PUBLISHED,
+                State.SUBTITLE_PUSHED,
+            ):
+                continue
+            job_dir = config.job_dir(job.video_id)
             tracks = [
                 (job_dir / "zh.srt", LAN_ZH),
                 (job_dir / "en.srt", LAN_EN),
             ]
             missing = [str(p) for p, _ in tracks if not p.exists()]
             if missing:
-                log_mod.log(f"P{outcome.part_index} 缺少字幕，跳过：{missing}")
+                log_mod.log(f"P{index} 缺少字幕，跳过：{missing}")
                 continue
-            log_mod.log(f"P{outcome.part_index} 推送字幕（cid={cid}）")
+            log_mod.log(f"P{index} 推送字幕（cid={cid}）")
             payload, part_aid, part_cid = bili.push_subtitles(
                 collection.bvid, tracks, cid=cid
             )
             store.advance(
-                outcome.video_id,
+                job.video_id,
                 State.DONE,
                 "已推送字幕轨：" + ", ".join(t["lan"] for t in payload),
                 aid=part_aid,
@@ -412,11 +519,18 @@ def _follow_collection(
                 bvid=collection.bvid,
             )
 
-    store.advance_collection(collection.collection_id, State.DONE, "全部字幕已推送")
-    log_mod.log(f"集合完成：{collection.bvid}，共 {len(ready)} P")
+    store.advance_collection(
+        collection.collection_id, CollectionState.DONE, "全部字幕已推送"
+    )
+    log_mod.log(f"集合完成：{collection.bvid}，共 {len(parts)} P")
+    result = _result_from_store(store, collection)
+    result.playlist_title = playlist.title
+    return result
 
 
 def _result_from_store(store: Store, collection: Collection) -> CollectionResult:
+    # 调用方手里的 collection 可能是推进前的快照，状态一律以库里为准
+    collection = store.get_collection(collection.collection_id) or collection
     parts = [
         PartOutcome(
             video_id=job.video_id,
@@ -437,12 +551,7 @@ def _result_from_store(store: Store, collection: Collection) -> CollectionResult
     )
 
 
-__all__ = [
-    "CollectionResult",
-    "PartOutcome",
-    "resume_collections",
-    "run_collection",
-]
+# ---------- 续跑与重试 ----------
 
 
 def resume_collections(
@@ -452,10 +561,10 @@ def resume_collections(
     *,
     wait: bool = False,
 ) -> list[CollectionResult]:
-    """推进已投稿的多 P 稿件：等审核 → 逐 P 推字幕。
+    """推进已投稿的集合：等审核 → 逐 P 推字幕。
 
-    集合的推进必须走这里而不是 `runner.resume_many`：单个分 P 的
-    `resume` 只会推自己那一个 cid，而集合要知道分 P 与 cid 的对应关系。
+    集合的推进必须走这里而不是 `runner.resume_many`：单个分 P 的 `resume`
+    只会推自己那一个 cid，而集合要知道分 P 与 cid 的对应关系。
     """
     config.ensure_dirs()
     config.apply_gates()
@@ -474,14 +583,28 @@ def resume_collections(
             collections = [
                 c
                 for c in store.list_collections()
-                if c.state in (State.PUBLISHED, State.SUBTITLE_PUSHED)
+                if c.state
+                in (CollectionState.PUBLISHED, CollectionState.READY)
             ]
 
         results: list[CollectionResult] = []
         for collection in collections:
-            results.append(
-                _resume_one(config, profile, store, collection, wait=wait)
-            )
+            try:
+                results.append(
+                    _resume_one(config, profile, store, collection, wait=wait)
+                )
+            except Exception as exc:  # noqa: BLE001 - 单个集合失败不影响其它
+                message = f"{type(exc).__name__}: {exc}"
+                store.fail_collection(collection.collection_id, message)
+                results.append(
+                    CollectionResult(
+                        collection_id=collection.collection_id,
+                        playlist_title=collection.title or "",
+                        state=CollectionState.FAILED,
+                        bvid=collection.bvid,
+                        error=message,
+                    )
+                )
         return results
     finally:
         store.close()
@@ -495,82 +618,51 @@ def _resume_one(
     *,
     wait: bool,
 ) -> CollectionResult:
-    parts = store.parts(collection.collection_id)
-    outcomes = [
-        PartOutcome(
-            video_id=job.video_id,
-            part_index=job.part_index or index,
-            title=job.title or job.video_id,
-            ok=job.state != State.FAILED,
-            error=job.error,
-        )
-        for index, job in enumerate(parts, start=1)
-    ]
-    result = CollectionResult(
-        collection_id=collection.collection_id,
-        playlist_title=collection.title or "",
-        parts=outcomes,
-        state=collection.state,
-        bvid=collection.bvid,
-        error=collection.error,
+    playlist = playlist_mod.Playlist(
+        playlist_id=collection.collection_id,
+        title=collection.title or "",
+        uploader="",
+        entries=[
+            playlist_mod.PlaylistEntry(
+                job.video_id, job.title or "", job.source_url, job.part_index or i
+            )
+            for i, job in enumerate(
+                store.parts(collection.collection_id), start=1
+            )
+        ],
     )
-    if not collection.bvid:
-        return result
+    return _finish_published(config, profile, store, collection, playlist)
 
-    # 只推进还没完成的分 P，已推过的不重复推（B 站会返回 79001）
-    pending = [
-        o
-        for o, job in zip(outcomes, parts, strict=False)
-        if o.ok and job.state in (State.PUBLISHED, State.SUBTITLE_PUSHED)
-    ]
-    if not pending:
-        return result
 
-    pipeline = Pipeline(config, profile, store=store)
-    try:
-        anchor = store.get(pending[0].video_id)
-        if anchor is None:
-            return result
-        if not pipeline._await_review(anchor, wait=wait):
-            return result
-    finally:
-        pipeline.close()
+def retry_collection(store: Store, collection_id: str) -> CollectionState:
+    """把集合回退到最早需要重做的阶段。
 
-    with BiliClient(config.cookie_path) as bili:
-        bili.check_login()
-        all_parts = bili.archive_parts(collection.bvid)
-        by_index = {o.part_index: o for o in outcomes if o.ok}
-        for part_index, (aid, cid) in enumerate(all_parts, start=1):
-            outcome = by_index.get(part_index)
-            if outcome is None:
-                continue
-            job = store.get(outcome.video_id)
-            if job is None or job.state not in (
-                State.PUBLISHED,
-                State.SUBTITLE_PUSHED,
-            ):
-                continue
-            job_dir = config.job_dir(outcome.video_id)
-            tracks = [
-                (job_dir / "zh.srt", LAN_ZH),
-                (job_dir / "en.srt", LAN_EN),
-            ]
-            if any(not p.exists() for p, _ in tracks):
-                continue
-            payload, part_aid, part_cid = bili.push_subtitles(
-                collection.bvid, tracks, cid=cid
-            )
-            store.advance(
-                outcome.video_id,
-                State.DONE,
-                "已推送字幕轨：" + ", ".join(t["lan"] for t in payload),
-                aid=part_aid,
-                cid=part_cid,
-                bvid=collection.bvid,
-            )
+    有分 P 失败 → 回 preparing（只补失败的，已就绪的不会重做）；
+    已投稿 → 不动，走 resume；
+    其余 → 回 pending。
+    """
+    collection = store.get_collection(collection_id)
+    if collection is None:
+        raise PipelineError(f"集合不存在：{collection_id}")
+    if collection.state == CollectionState.PUBLISHED:
+        return collection.state
 
-    store.advance_collection(collection.collection_id, State.DONE, "全部字幕已推送")
-    refreshed = store.get_collection(collection.collection_id) or collection
-    result.state = refreshed.state
-    result.error = refreshed.error
-    return result
+    parts = store.parts(collection_id)
+    failed = [j for j in parts if j.state == State.FAILED]
+    for job in failed:
+        # 失败的子任务要放开，否则下一轮仍被判为失败而不再尝试
+        store.advance(job.video_id, State.PENDING, "重试：重置分 P")
+    target = (
+        CollectionState.PREPARING if failed else CollectionState.PENDING
+    )
+    store.advance_collection(collection_id, target, f"手动重试（回退到 {target.value}）")
+    return target
+
+
+__all__ = [
+    "CollectionResult",
+    "PartOutcome",
+    "resume_collections",
+    "retry_collection",
+    "run_collection",
+]
