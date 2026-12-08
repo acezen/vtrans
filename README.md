@@ -7,6 +7,9 @@ vtrans run "https://www.youtube.com/watch?v=xxxxxxxxxxx"
 
 # 一次传多个，并行跑
 vtrans run URL1 URL2 URL3
+
+# 播放列表：合成一个多 P 稿件
+vtrans run "https://youtube.com/playlist?list=XXXX" --multi-part
 ```
 
 ## 流程
@@ -22,6 +25,7 @@ vtrans run URL1 URL2 URL3
 - **领域档案**：术语、ASR 修正、风格、分区抽成 JSON
 - **全自动闭环**：投稿后同进程轮询审核并推字幕，推完即退出
 - **多视频并行**：一次传多个地址各跑一条流水线，单个失败不影响其它
+- **播放列表 → 多 P 稿件**：`--multi-part` 把整列表投成一个稿件，分 P 标题自动带序号
 
 ## 依赖
 
@@ -51,9 +55,9 @@ vtrans check               # 校验登录态
 
 | 命令 | 作用 |
 |---|---|
-| `vtrans run URL...` | 全流程，可传多个并行；也接受裸 video_id；`--dry-run` 不真投稿，`--profile` 指定档案，`-j N` 指定并发 |
+| `vtrans run URL...` | 全流程，可传多个并行；也接受裸 video_id 与播放列表；`--dry-run` 不真投稿，`--profile` 指定档案，`-j N` 指定并发，`--multi-part` 合成多 P 稿件 |
 | `vtrans status` / `log ID` | 任务列表 / 单个任务的事件流 |
-| `vtrans resume [ID...] --wait` | 投稿后中断：接着盯审核并推字幕，多个 ID 并行 |
+| `vtrans resume [ID...] --wait` | 投稿后中断：接着盯审核并推字幕；多个 ID 并行，集合按分 P 逐个推 |
 | `vtrans retry ID` | 失败后回退到最早缺失阶段 |
 
 `run` 阻塞到字幕推送完成，长任务建议 `nohup ... &`；设 `VTRANS_AUTO_FOLLOW=0` 则在投稿后退出。
@@ -71,6 +75,29 @@ vtrans check               # 校验登录态
 
 同一地址传两次只跑一遍；某条失败时状态表记 `failed`，其余继续，最后按输入顺序
 打一张汇总表，有失败则退出码非 0。
+
+## 播放列表与多 P
+
+传 `list=` 地址时有两种行为：
+
+```bash
+# 默认：展开后每集单独投稿，各是一个稿件
+vtrans run "https://youtube.com/playlist?list=XXXX"
+
+# 合成一个多 P 稿件
+vtrans run "https://youtube.com/playlist?list=XXXX" --multi-part
+```
+
+多 P 模式分三段：**并行准备**（各集下载/翻译，失败只影响那一集）→ **一次投稿**
+（所有成功的集交给一次 `biliup upload`，一个稿件多个分 P）→ **逐 P 推字幕**
+（每个分 P 有自己的 cid，字幕按分 P 绑定）。
+
+分 P 标题由上传文件名决定 —— biliup 的 `Video.title` 不传值，B 站按文件名回填。
+所以投稿前会在 `work/<collection_id>/parts/` 下建一批名字正确的**符号链接**
+（十几集几百 MB，复制太浪费），名字形如 `P1 肩部热身这样做.mp4`。
+
+部分失败不会拖住整组：能投的先投进稿件，失败的在汇总表里单列，修好后可用
+`biliup append --vid <BV号> <文件>` 追加。
 
 ## 领域档案
 
@@ -114,7 +141,7 @@ vtrans check               # 校验登录态
 ## 开发
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v   # 并行编排的桩测，不碰网络
+.venv/bin/python -m unittest discover -s tests -v   # 并行编排与多 P 的桩测，不碰网络
 ```
 
 ## License

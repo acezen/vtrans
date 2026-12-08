@@ -155,15 +155,27 @@ class BiliClient:
 
     def archive_ids(self, bvid: str) -> tuple[int, int]:
         """返回 (aid, cid)。多 P 稿件取第一个分 P。"""
+        parts = self.archive_parts(bvid)
+        if not parts:
+            raise BiliError(f"稿件 {bvid} 没有视频分 P")
+        aid, cid = parts[0]
+        return aid, cid
+
+    def archive_parts(self, bvid: str) -> list[tuple[int, int]]:
+        """返回所有分 P 的 [(aid, cid), ...]，按分 P 顺序。
+
+        多 P 稿件的每个分 P 是独立的字幕载体：字幕按 (aid, cid) 绑定，
+        投一个 16 P 的稿件就要推 16 组字幕。
+        """
         data = self.archive_view(bvid)
         videos = data.get("videos") or []
-        if not videos:
-            raise BiliError(f"稿件 {bvid} 没有视频分 P")
-        first = videos[0]
-        aid, cid = first.get("aid"), first.get("cid")
-        if aid is None or cid is None:
-            raise BiliError(f"稿件 {bvid} 缺少 aid/cid：{first}")
-        return int(aid), int(cid)
+        parts: list[tuple[int, int]] = []
+        for video in videos:
+            aid, cid = video.get("aid"), video.get("cid")
+            if aid is None or cid is None:
+                raise BiliError(f"稿件 {bvid} 的分 P 缺少 aid/cid：{video}")
+            parts.append((int(aid), int(cid)))
+        return parts
 
     def review_state(self, bvid: str) -> tuple[int | None, str]:
         """返回 (state 数值, state_desc 文案)。"""
@@ -237,20 +249,34 @@ class BiliClient:
         self._unwrap(payload, "绑定字幕轨")
 
     def push_subtitles(
-        self, bvid: str, tracks: list[tuple[Path, str]]
+        self,
+        bvid: str,
+        tracks: list[tuple[Path, str]],
+        cid: int | None = None,
     ) -> tuple[list[dict[str, Any]], int, int]:
         """上传并绑定多条字幕轨。tracks 为 [(srt 路径, 语言代码)]。
+
+        `cid` 指定推哪个分 P；省略时用第一个分 P（单 P 稿件的唯一选择）。
 
         顺带返回 (aid, cid)：调用方存进任务表，后续校验就不必再查稿件接口，
         少一次请求也就少一次撞 412 的机会。
         """
-        aid, cid = self.archive_ids(bvid)
+        aid, resolved = self.resolve_part(bvid, cid)
         payload = []
         for srt_path, lan in tracks:
             url = self.upload_subtitle_file(srt_path)
             payload.append({"url": url, "lan": lan, "subtitle_id": 0})
-        self.presave_subtitles(aid, cid, payload)
-        return payload, aid, cid
+        self.presave_subtitles(aid, resolved, payload)
+        return payload, aid, resolved
+
+    def resolve_part(self, bvid: str, cid: int | None = None) -> tuple[int, int]:
+        """把 (bvid, cid) 归一成 (aid, cid)；cid 为空时取第一个分 P。"""
+        if cid is None:
+            return self.archive_ids(bvid)
+        for aid, part_cid in self.archive_parts(bvid):
+            if part_cid == cid:
+                return aid, cid
+        raise BiliError(f"稿件 {bvid} 里没有 cid={cid} 的分 P")
 
     def list_subtitles(self, bvid: str, cid: int) -> list[dict[str, Any]]:
         """查询播放器实际可见的字幕轨，用于校验是否生效。

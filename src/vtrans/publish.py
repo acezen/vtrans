@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -170,7 +171,7 @@ def preflight_cookie(config: Config) -> None:
 
 def upload(
     config: Config,
-    video_path: Path,
+    video_path: Path | list[Path],
     *,
     title: str,
     desc: str,
@@ -180,8 +181,19 @@ def upload(
     source: str = "",
     dry_run: bool = False,
 ) -> str:
-    """调用 biliup 投稿，返回 bvid。"""
+    """调用 biliup 投稿，返回 bvid。
+
+    `video_path` 传列表即为**多 P 投稿**：biliup 把多个文件路径塞进同一个
+    稿件的 videos 数组，一个稿件下多个分 P。
+
+    分 P 标题取上传文件名（biliup 的 Video.title 为 None，由 B 站按文件名
+    回填），所以要控制分 P 名字就得控制文件名——见 `stage_parts`。
+    """
     preflight_cookie(config)
+
+    paths = [video_path] if isinstance(video_path, Path) else list(video_path)
+    if not paths:
+        raise PublishError("没有可投稿的视频文件")
 
     if len(title) > 80:
         title = title[:77] + "..."
@@ -206,7 +218,7 @@ def upload(
         cmd += ["--source", source]
     if cover is not None:
         cmd += ["--cover", str(cover)]
-    cmd.append(str(video_path))
+    cmd += [str(p) for p in paths]
 
     if dry_run:
         return "DRY_RUN"
@@ -251,3 +263,67 @@ def _resolve_bvid_from_list(config: Config, title: str, upload_output: str) -> s
         f"投稿输出尾部：{upload_output.strip()[-400:]}\n"
         f"list 候选：{sorted(bvids) if bvids else '未按标题匹配到'}"
     )
+
+
+# 文件名里不能出现的字符（Windows 更严，跨平台统一处理）
+_BAD_NAME_CHARS = re.compile(r'[\\/:*?"<>|\n\r\t]')
+
+# 分 P 文件名长度上限。B 站分 P 标题有长度限制，留出 "P12 " 前缀和扩展名余量。
+MAX_PART_NAME_CHARS = 60
+
+
+def safe_part_name(text: str) -> str:
+    """把标题变成可用作文件名的分 P 名。
+
+    B 站分 P 标题取自上传文件名，所以要控制分 P 名字只能先控制文件名。
+    这里做保守清洗：去掉路径分隔符与非法字符，压缩空白，截断到上限。
+    """
+    name = _BAD_NAME_CHARS.sub(" ", text or "").strip()
+    name = re.sub(r"\s+", " ", name)
+    if not name:
+        name = "未命名"
+    if len(name) > MAX_PART_NAME_CHARS:
+        name = name[: MAX_PART_NAME_CHARS - 1].rstrip() + "…"
+    return name
+
+
+def stage_parts(
+    video_paths: list[Path], part_names: list[str], stage_dir: Path
+) -> list[Path]:
+    """给每个分 P 造一个名字正确的入口文件，返回可直接交给 biliup 的路径。
+
+    用符号链接而不是复制：一个播放列表十几集、每集几百 MB，复制一遍既慢又
+    占磁盘，而 biliup 只是按路径读文件，链接对它透明。
+
+    符号链接在个别平台上可能不可用，失败时回退到硬链接，再失败才复制。
+    """
+    if len(video_paths) != len(part_names):
+        raise PublishError(
+            f"分 P 数量与标题数量不一致：{len(video_paths)} vs {len(part_names)}"
+        )
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    staged: list[Path] = []
+    used: set[str] = set()
+    for index, (path, name) in enumerate(zip(video_paths, part_names, strict=True), start=1):
+        if not path.exists():
+            raise PublishError(f"分 P 视频不存在：{path}")
+        base = safe_part_name(name)
+        # 同名分 P 会互相覆盖，补序号保证唯一
+        candidate = base
+        if candidate in used:
+            candidate = f"{base} ({index})"
+        used.add(candidate)
+
+        target = stage_dir / f"{candidate}{path.suffix or '.mp4'}"
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        try:
+            target.symlink_to(path.resolve())
+        except OSError:
+            try:
+                target.hardlink_to(path.resolve())
+            except OSError:
+                shutil.copy2(path, target)
+        staged.append(target)
+    return staged

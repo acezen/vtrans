@@ -285,7 +285,11 @@ class Pipeline:
             time.sleep(self.config.review_poll_seconds)
 
     def _stage_push_subtitle(self, job: Job) -> None:
-        """推送中英双轨字幕，一次 preSave 绑定两条轨。"""
+        """推送中英双轨字幕，一次 preSave 绑定两条轨。
+
+        多 P 稿件里每个分 P 是独立的字幕载体，`job.cid` 指出这集是哪个分 P；
+        单 P 任务 cid 为空，由客户端取第一个分 P。
+        """
         assert job.bvid, "任务缺少 bvid"
         job_dir = self._job_dir(job.video_id)
         tracks = [
@@ -298,7 +302,7 @@ class Pipeline:
 
         with BiliClient(self.config.cookie_path) as bili:
             bili.check_login()
-            payload, aid, cid = bili.push_subtitles(job.bvid, tracks)
+            payload, aid, cid = bili.push_subtitles(job.bvid, tracks, cid=job.cid)
         self.store.advance(
             job.video_id,
             State.DONE,

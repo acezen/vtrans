@@ -7,6 +7,8 @@ from pathlib import Path
 
 import typer
 
+from . import collection
+from . import playlist as playlist_mod
 from . import runner
 from .config import Config
 from .domain import DomainProfile
@@ -40,13 +42,44 @@ def run(
     jobs: int = typer.Option(
         0, "--jobs", "-j", help="并发数，默认取 VTRANS_JOBS（3）；1 表示串行"
     ),
+    multi_part: bool = typer.Option(
+        False,
+        "--multi-part",
+        help="播放列表投成一个多 P 稿件；不加则每集单独投稿",
+    ),
 ) -> None:
     """下载 → 规整字幕 → 翻译 → 投稿 → 盯审核推字幕（可用 VTRANS_AUTO_FOLLOW=0 关掉）。
 
     传多个地址时并行跑，各任务互不影响；单个视频失败不会中断其它视频。
+    传播放列表地址时默认每集单独投稿，加 `--multi-part` 则合成一个多 P 稿件。
     """
     config = _config(home)
     domain = _profile(profile)
+
+    # 播放列表地址单独处理：展开成有序的分 P 清单
+    playlist_urls = [u for u in urls if playlist_mod.is_playlist_url(u)]
+    plain_urls = [u for u in urls if u not in playlist_urls]
+
+    if playlist_urls and plain_urls:
+        typer.echo(
+            "播放列表地址不能和单个视频地址混着传，请分开执行", err=True
+        )
+        raise typer.Exit(1)
+
+    if playlist_urls:
+        url = playlist_urls[0]
+        if not multi_part:
+            # 不加 --multi-part 时按普通多视频处理：展开后各投各的
+            expanded = playlist_mod.expand(config, url)
+            typer.echo(
+                f"播放列表共 {len(expanded.entries)} 个视频，"
+                f"每集单独投稿（加 --multi-part 可合成一个多 P 稿件）"
+            )
+            urls = [e.url for e in expanded.entries]
+        else:
+            _run_collection(config, domain, url, dry_run=dry_run, jobs=jobs or None)
+            return
+
     results = runner.run_many(
         config, domain, urls, dry_run=dry_run, jobs=jobs or None
     )
@@ -67,6 +100,51 @@ def run(
     _print_summary(results, dry_run=dry_run)
     if any(result.error for result in results):
         raise typer.Exit(1)
+
+
+def _run_collection(
+    config: Config,
+    domain: DomainProfile,
+    url: str,
+    *,
+    dry_run: bool,
+    jobs: int | None,
+) -> None:
+    """把一个播放列表投成一个多 P 稿件，并打印分 P 汇总。"""
+    try:
+        result = collection.run_collection(
+            config, domain, url, dry_run=dry_run, jobs=jobs
+        )
+    except (PipelineError, playlist_mod.PlaylistError) as exc:
+        typer.echo(f"播放列表处理失败：{exc}", err=True)
+        raise typer.Exit(1) from exc
+
+    typer.echo("")
+    typer.echo(f"播放列表《{result.playlist_title}》共 {len(result.parts)} P")
+    for part in result.parts:
+        if part.ok:
+            typer.echo(f"  ✓ P{part.part_index} {part.title}")
+        else:
+            typer.echo(
+                f"  ✗ P{part.part_index} {part.title}  {part.error}", err=True
+            )
+
+    if result.bvid:
+        typer.echo(f"\n稿件：https://www.bilibili.com/video/{result.bvid}")
+    if result.error:
+        typer.echo(f"集合状态：{result.state}  {result.error}", err=True)
+        raise typer.Exit(1)
+
+    failed = result.failed_parts
+    if failed:
+        typer.echo("")
+        typer.echo("以下分 P 未投进本稿件，修复后可用 append 追加：")
+        for part in failed:
+            typer.echo(f"  P{part.part_index} {part.video_id}")
+        raise typer.Exit(1)
+
+    if result.state == State.PUBLISHED:
+        typer.echo("审核未通过，稍后执行 `vtrans resume` 继续推送字幕")
 
 
 def _print_summary(results: list[runner.JobResult], dry_run: bool = False) -> None:
@@ -106,22 +184,43 @@ def resume(
     ),
 ) -> None:
     """等审核通过后推送中英双轨字幕；推送完成即结束。"""
+    config = _config(home)
+    had_error = False
+
+    # 多 P 集合与普通任务分开推进：集合要按分 P 对 cid，单任务做不到
     try:
-        results = runner.resume_many(
-            _config(home), None, video_ids or None, wait=wait, jobs=jobs or None
+        collections = collection.resume_collections(
+            config, None, video_ids or None, wait=wait
         )
     except PipelineError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
-    if not results:
+    for item in collections:
+        line = f"{item.collection_id}: {item.state}"
+        if item.bvid:
+            line += f"  https://www.bilibili.com/video/{item.bvid}"
+        if item.error:
+            line += f"  [错误] {item.error}"
+            had_error = True
+        typer.echo(line)
+
+    try:
+        results = runner.resume_many(
+            config, None, video_ids or None, wait=wait, jobs=jobs or None
+        )
+    except PipelineError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if not results and not collections:
         typer.echo("没有待审核的任务")
         return
     for result in results:
         line = f"{result.video_id}: {result.state}"
         if result.error:
             line += f"  [错误] {result.error}"
+            had_error = True
         typer.echo(line)
-    if any(result.error for result in results):
+    if had_error:
         raise typer.Exit(1)
 
 
