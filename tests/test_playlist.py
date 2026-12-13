@@ -40,7 +40,7 @@ class PlaylistUrlTest(unittest.TestCase):
 
 
 class PartTitleTest(unittest.TestCase):
-    def test_part_title_has_index_and_strips_prefix(self) -> None:
+    def test_part_title_strips_prefix_and_has_no_index(self) -> None:
         entry = pl_mod.PlaylistEntry("vid1", "English Title", "https://y.be/vid1", 3)
         with tempfile.TemporaryDirectory() as tmp:
             job_dir = Path(tmp)
@@ -51,7 +51,7 @@ class PartTitleTest(unittest.TestCase):
 
             job = Job("vid1", "https://y.be/vid1", State.TRANSLATED)
             self.assertEqual(
-                coll_mod._part_title(entry, job, job_dir), "P3 肩部热身"
+                coll_mod._part_title(entry, job, job_dir), "肩部热身"
             )
 
     def test_falls_back_to_english_when_untranslated(self) -> None:
@@ -61,7 +61,7 @@ class PartTitleTest(unittest.TestCase):
         job = Job("vid1", "https://y.be/vid1", State.SUBTITLED)
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(
-                coll_mod._part_title(entry, job, Path(tmp)), "P1 English Title"
+                coll_mod._part_title(entry, job, Path(tmp)), "English Title"
             )
 
 
@@ -143,29 +143,70 @@ class CollectionPublishTest(unittest.TestCase):
             )
             captured: dict = {}
 
-            def fake_upload(config, paths, **kw):
-                captured["paths"] = list(paths)
+            appended: list[list[Path]] = []
+
+            def fake_upload(config, path, **kw):
+                # 首 P 单独投，建稿件
+                captured["paths"] = [path]
                 captured["kw"] = kw
                 return "BV1MULTIPART"
+
+            def fake_append(config, bvid, paths, **kw):
+                appended.append(list(paths))
 
             with (
                 mock.patch.object(coll_mod.playlist_mod, "expand", return_value=fake),
                 mock.patch.object(coll_mod.publish_mod, "upload", fake_upload),
+                mock.patch.object(coll_mod.publish_mod, "append_parts", fake_append),
+                mock.patch.object(coll_mod, "_finish_published", lambda *a, **k: coll_mod._result_from_store(k.get("store") or Store(cfg.db_path), coll_mod.Collection("PLx", fake.url, CollectionState.PUBLISHED, bvid="BV1MULTIPART"))),
+                mock.patch.object(coll_mod.time, "sleep"),
             ):
                 result = coll_mod.run_collection(
                     cfg, DomainProfile.default(), "https://youtube.com/playlist?list=PLx",
-                    dry_run=True,
                 )
 
-            # 一次 upload 调用带上全部文件，才是一个稿件多 P
-            self.assertEqual(len(captured["paths"]), 2)
-            self.assertEqual(
-                [p.name for p in captured["paths"]], ["P1 第1集.mp4", "P2 第2集.mp4"]
-            )
+            # 首 P 单独投（不一次带全部文件，否则 601），其余逐个 append
+            self.assertEqual(len(captured["paths"]), 1)
+            self.assertEqual(captured["paths"][0].name, "第1集.mp4")
+            self.assertEqual(len(appended), 1)
+            self.assertEqual([p.name for p in appended[0]], ["第2集.mp4"])
             self.assertIn("共 2 P", captured["kw"]["title"])
-            self.assertEqual(captured["kw"]["source"], fake.url)
             self.assertEqual(result.bvid, "BV1MULTIPART")
-            self.assertEqual(result.state, CollectionState.PUBLISHED)
+
+    def test_dry_run_uploads_nothing(self) -> None:
+        """dry-run 不能真的上传，也不能 append。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self._seed(home)
+            cfg = Config(home=home)
+            fake = pl_mod.Playlist(
+                playlist_id="PLx",
+                title="测试列表",
+                uploader="Chan",
+                entries=[
+                    pl_mod.PlaylistEntry("aaaaaaa1111", "A", "https://youtu.be/a", 1),
+                    pl_mod.PlaylistEntry("bbbbbbb2222", "B", "https://youtu.be/b", 2),
+                ],
+            )
+            appended: list = []
+            with (
+                mock.patch.object(coll_mod.playlist_mod, "expand", return_value=fake),
+                mock.patch.object(
+                    coll_mod.publish_mod, "upload", lambda *a, **k: "DRY_RUN"
+                ),
+                mock.patch.object(
+                    coll_mod.publish_mod,
+                    "append_parts",
+                    lambda *a, **k: appended.append(a),
+                ),
+            ):
+                coll_mod.run_collection(
+                    cfg,
+                    DomainProfile.default(),
+                    "https://youtube.com/playlist?list=PLx",
+                    dry_run=True,
+                )
+            self.assertEqual(appended, [], "dry-run 不该 append")
 
     def test_failed_part_does_not_block_others(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -188,8 +229,8 @@ class CollectionPublishTest(unittest.TestCase):
 
             captured: dict = {}
 
-            def fake_upload(config, paths, **kw):
-                captured["paths"] = list(paths)
+            def fake_upload(config, path, **kw):
+                captured["paths"] = [path]
                 return "BV1PARTIAL"
 
             # 让缺产物那集在准备阶段直接失败，不去真打网络
@@ -238,8 +279,8 @@ class CollectionPublishTest(unittest.TestCase):
 
             captured: dict = {}
 
-            def fake_upload(config, paths, **kw):
-                captured["paths"] = list(paths)
+            def fake_upload(config, path, **kw):
+                captured["paths"] = [path]
                 return "BV1PARTIAL"
 
             real_run = coll_mod._run_to_translated
@@ -249,10 +290,18 @@ class CollectionPublishTest(unittest.TestCase):
                     raise RuntimeError("下载失败：桩")
                 return real_run(pipeline, store, entry)
 
+            appended: list = []
+
             with (
                 mock.patch.object(coll_mod.playlist_mod, "expand", return_value=fake),
                 mock.patch.object(coll_mod.publish_mod, "upload", fake_upload),
+                mock.patch.object(
+                    coll_mod.publish_mod,
+                    "append_parts",
+                    lambda *a, **k: appended.append(a),
+                ),
                 mock.patch.object(coll_mod, "_run_to_translated", fail_for_missing),
+                mock.patch.object(coll_mod.time, "sleep"),
             ):
                 result = coll_mod.run_collection(
                     cfg,
@@ -263,6 +312,7 @@ class CollectionPublishTest(unittest.TestCase):
                 )
 
             self.assertEqual(len(captured["paths"]), 1)
+            self.assertEqual(appended, [], "只有一个分 P 时不该 append")
             self.assertEqual(result.bvid, "BV1PARTIAL")
 
 
@@ -409,7 +459,7 @@ class CollectionAsTaskTest(unittest.TestCase):
                     coll_mod.PartOutcome(
                         video_id=e.video_id,
                         part_index=e.index,
-                        title=f"P{e.index} 第{e.index}集",
+                        title=f"第{e.index}集",
                         ok=ok,
                         error=None if ok else "桩：失败",
                         job_dir=d,

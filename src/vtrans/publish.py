@@ -275,6 +275,82 @@ def upload(
     return _resolve_bvid_from_list(config, title, combined)
 
 
+def append_parts(
+    config: Config,
+    bvid: str,
+    video_paths: list[Path],
+    *,
+    title: str = "",
+    desc: str = "",
+    tags: str | None = None,
+    tid: int | None = None,
+    source: str = "",
+    cover: Path | None = None,
+    dry_run: bool = False,
+) -> None:
+    """往已有稿件追加分 P（`biliup append`）。
+
+    这是绕开 601 限流的关键：一次投 16 P 会让 B 站判定「上传视频过快」，
+    但一次投 1 P 不会。所以多 P 投稿改成「先投第 1 P 建稿件，再逐个 append」。
+
+    biliup 的 append 内部是「上传文件 → 取现有稿件 → 合并 videos → 重新提交」，
+    所以每次 append 都是一次完整的稿件编辑，**必须串行**，且两次之间要留间隔。
+    """
+    if not video_paths:
+        return
+    preflight_cookie(config)
+    if dry_run:
+        return
+
+    cmd = [
+        config.biliup,
+        "-u",
+        str(config.biliup_cookie_path),
+        "append",
+        "--vid",
+        bvid,
+        "--copyright",
+        str(config.copyright),
+        "--tid",
+        str(tid if tid is not None else config.tid),
+        "--tag",
+        tags if tags is not None else config.tags,
+        "--limit",
+        str(max(1, config.upload_limit)),
+    ]
+    if title:
+        cmd += ["--title", title[:80]]
+    if desc:
+        cmd += ["--desc", desc]
+    if source:
+        cmd += ["--source", source]
+    if cover is not None:
+        cmd += ["--cover", str(cover)]
+    cmd += [str(p) for p in video_paths]
+
+    combined = ""
+    for attempt in range(UPLOAD_ROUNDS):
+        if attempt:
+            wait = UPLOAD_ROUND_SLEEP * attempt
+            log_mod.log(
+                f"  追加被限流（601），{wait:.0f}s 后重试"
+                f"（第 {attempt + 1}/{UPLOAD_ROUNDS} 轮）"
+            )
+            time.sleep(wait)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        combined = f"{result.stdout}\n{result.stderr}"
+        if result.returncode == 0:
+            return
+        if not _is_rate_limited(combined):
+            raise PublishError(
+                f"biliup append 失败：{combined.strip()[-800:]}"
+            )
+    raise PublishError(
+        f"biliup append 持续被限流（601）。\n"
+        f"biliup 输出尾部：{combined.strip()[-600:]}"
+    )
+
+
 def _resolve_bvid_from_list(config: Config, title: str, upload_output: str) -> str:
     """stdout 里没解析到 bvid 时，回退用 `biliup list` 按标题匹配。
 

@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -109,13 +110,30 @@ def run_collection(
                 f"先 `vtrans retry {collection.collection_id}` 重置"
             )
 
-        # 已投稿的集合只推进字幕，不重投
+        # 已投稿的集合：可能还差几个分 P 没追加上去（601 中断），
+        # 先补齐再推字幕。bvid 已存在时 _publish_parts 会走断点续传。
         if collection.state in (
             CollectionState.PUBLISHED,
             CollectionState.READY,
         ):
             if collection.state == CollectionState.PUBLISHED:
-                return _finish_published(config, profile, store, collection, playlist)
+                parts = store.parts(collection.collection_id)
+                missing = [
+                    job
+                    for job in parts
+                    if job.state not in (State.PUBLISHED, State.SUBTITLE_PUSHED, State.DONE)
+                    and job.state != State.FAILED
+                ]
+                if missing:
+                    log_mod.log(
+                        f"稿件 {collection.bvid} 还差 {len(missing)} 个分 P，"
+                        "先补齐再推字幕"
+                    )
+                    collection = store.get_collection(collection.collection_id) or collection
+                else:
+                    return _finish_published(
+                        config, profile, store, collection, playlist
+                    )
 
         # ---- 准备阶段：各分 P 并行跑到 translated ----
         store.advance_collection(
@@ -324,18 +342,18 @@ def _read_meta(job_dir: Path) -> dict:
 
 
 def _part_title(entry: playlist_mod.PlaylistEntry, job: Job, job_dir: Path) -> str:
-    """分 P 标题：P序号 + 中文标题。
+    """分 P 标题：只用中文标题，不拼序号。
 
     中文标题在翻译阶段写进 meta_zh.json，带【中英双字幕】前缀，这里剥掉——
     前缀是稿件级的，每集重复一遍没有意义。还没译完时退回英文原标题，
-    保证标题不会空着。
+    保证标题不会空着。序号由 B 站分 P 列表自己显示，文件名里不再叠一层。
     """
     zh = str(_read_meta_zh(job_dir).get("title") or "")
     title = zh or job.title or entry.title
     prefix = "【中英双字幕】"
     if title.startswith(prefix):
         title = title[len(prefix) :].strip()
-    return f"P{entry.index} {title}".strip()
+    return title.strip()
 
 
 def _read_meta_zh(job_dir: Path | None) -> dict:
@@ -363,7 +381,16 @@ def _publish_parts(
     *,
     dry_run: bool,
 ) -> str:
-    """把所有准备好的分 P 一次投成一个多 P 稿件。"""
+    """把分 P 逐个投成一个多 P 稿件。
+
+    **为什么不用一次上传全部**：16 个文件一次性交给 biliup，B 站会判定
+    「上传视频过快」直接 601 拒掉，与文件大小无关（单个 24MB 也拦）。
+    改成「先投第 1 P 建稿件，再逐个 append」，每步只有一个文件，
+    实测单个 24MB 文件 4 秒过，不再触发限流。
+
+    append 是「上传文件 → 取现有稿件 → 合并 videos → 重新提交」，所以每次
+    都是一次完整的稿件编辑，必须串行，且每步之间留间隔。
+    """
     video_paths: list[Path] = []
     for outcome in ready:
         if outcome.video_path is None or not outcome.video_path.exists():
@@ -397,23 +424,80 @@ def _publish_parts(
             config.job_dir(collection.collection_id) / "cover.jpg",
         )
 
-    log_mod.log(f"投稿多 P 稿件：{len(staged)} P")
-    bvid = publish_mod.upload(
-        config,
-        staged,
-        title=title,
-        desc=desc,
-        cover=cover,
-        source=playlist.url,
-        tags=meta_zh.get("tags") or profile.tags or config.tags,
-        tid=profile.tid or config.tid,
-        dry_run=dry_run,
-    )
-    if dry_run:
-        store.advance_collection(
-            collection.collection_id, CollectionState.PUBLISHED, "dry-run"
+    tags = meta_zh.get("tags") or profile.tags or config.tags
+    tid = profile.tid or config.tid
+
+    # ---- 第一步：投第 1 P，拿到 bvid ----
+    already = store.collection_bvid(collection.collection_id)
+    if already:
+        # 上一轮已经建好稿件，从断点继续，不重投第 1 P
+        bvid = already
+        log_mod.log(f"  稿件已存在 {bvid}，从断点继续")
+    else:
+        log_mod.log(f"投稿第 1/{len(staged)} P（建立稿件）")
+        bvid = publish_mod.upload(
+            config,
+            staged[0],
+            title=title,
+            desc=desc,
+            cover=cover,
+            source=playlist.url,
+            tags=tags,
+            tid=tid,
+            dry_run=dry_run,
         )
-        return bvid
+        if dry_run:
+            store.advance_collection(
+                collection.collection_id, CollectionState.PUBLISHED, "dry-run"
+            )
+            return bvid
+        store.advance_collection(
+            collection.collection_id,
+            CollectionState.PUBLISHED,
+            f"已建稿件 {bvid}，1/{len(staged)} P",
+            bvid=bvid,
+        )
+        store.advance(
+            ready[0].video_id,
+            State.PUBLISHED,
+            f"稿件首 P（{bvid}）",
+            bvid=bvid,
+        )
+
+    # ---- 第二步：逐个 append 其余分 P ----
+    done = store.appended_parts(collection.collection_id)
+    for index, (outcome, path) in enumerate(
+        zip(ready, staged, strict=True), start=1
+    ):
+        if index == 1:
+            continue  # 第 1 P 已经在建稿件时投过
+        if outcome.video_id in done:
+            log_mod.log(f"  P{index} 已追加过，跳过")
+            store.advance(
+                outcome.video_id, State.PUBLISHED, f"已追加到 {bvid}", bvid=bvid
+            )
+            continue
+        log_mod.log(f"追加第 {index}/{len(staged)} P")
+        publish_mod.append_parts(
+            config,
+            bvid,
+            [path],
+            title=title,
+            desc=desc,
+            tags=tags,
+            tid=tid,
+            source=playlist.url,
+            cover=cover,
+        )
+        store.mark_appended(collection.collection_id, outcome.video_id)
+        store.advance(
+            outcome.video_id,
+            State.PUBLISHED,
+            f"已追加到 {bvid}",
+            bvid=bvid,
+        )
+        if config.part_upload_interval:
+            time.sleep(config.part_upload_interval)
 
     store.advance_collection(
         collection.collection_id,
@@ -421,10 +505,6 @@ def _publish_parts(
         f"已投稿 {bvid}，{len(staged)} P",
         bvid=bvid,
     )
-    for outcome in ready:
-        store.advance(
-            outcome.video_id, State.PUBLISHED, f"随集合投为 {bvid}", bvid=bvid
-        )
     return bvid
 
 

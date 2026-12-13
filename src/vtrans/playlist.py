@@ -35,12 +35,11 @@ class PlaylistEntry:
 
     @property
     def part_title(self) -> str:
-        """分 P 标题：序号 + 标题。
+        """分 P 标题：只用标题本身，不带序号。
 
-        B 站分 P 标题由上传文件名决定（biliup 不传 title 字段），
-        所以这里定下的名字会原样出现在分 P 列表里。
+        B 站分 P 列表自带 P1/P2 序号，文件名里再写一遍是重复的。
         """
-        return f"P{self.index} {self.title}".strip()
+        return self.title.strip()
 
 
 @dataclass

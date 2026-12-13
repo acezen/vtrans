@@ -357,6 +357,40 @@ class Store:
             )
             self.conn.commit()
 
+    def collection_bvid(self, collection_id: str) -> str | None:
+        """集合已建好的稿件 bvid（断点续传用）。"""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT bvid FROM collections WHERE collection_id=?",
+                (collection_id,),
+            ).fetchone()
+        return row["bvid"] if row and row["bvid"] else None
+
+    def appended_parts(self, collection_id: str) -> set[str]:
+        """已成功追加进稿件的分 P（video_id 集合）。
+
+        用事件表记：追加成功就写一条 `appended` 事件。这样中断后重跑能跳过
+        已追加的分 P，不必重新上传几百 MB。
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT video_id FROM events WHERE video_id IN"
+                " (SELECT video_id FROM jobs WHERE collection_id=?)"
+                " AND state=?",
+                (collection_id, "appended"),
+            ).fetchall()
+        return {row["video_id"] for row in rows}
+
+    def mark_appended(self, collection_id: str, video_id: str) -> None:
+        """记一条「已追加」事件，不改变任务状态。"""
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO events (video_id, state, note, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (video_id, "appended", f"已追加到集合 {collection_id}", _now()),
+            )
+            self.conn.commit()
+
     def events(self, video_id: str) -> list[sqlite3.Row]:
         with self._lock:
             return self.conn.execute(

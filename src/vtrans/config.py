@@ -190,6 +190,12 @@ class Config:
         default_factory=lambda: int(_env("VTRANS_UPLOAD_LIMIT", "2"))
     )
 
+    # 逐个 append 分 P 之间的间隔（秒）。每次 append 都是一次完整的稿件编辑，
+    # 连着发太快仍可能触发风控。
+    part_upload_interval: float = field(
+        default_factory=lambda: float(_env("VTRANS_PART_INTERVAL", "3"))
+    )
+
     # YouTube 字幕并发与间隔。timedtext 比视频下载敏感得多：实测 3 路并发抓
     # 16 集的字幕，一半直接 429。默认串行 + 每两次请求间隔 2 秒。
     subtitle_concurrency: int = field(
