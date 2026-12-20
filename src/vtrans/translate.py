@@ -149,6 +149,28 @@ def _is_transient(response: httpx.Response) -> bool:
     return response.status_code == 404 and "ModelNotOpen" in response.text
 
 
+def _response_format_rejected(response: httpx.Response) -> bool:
+    """服务端是否明确拒绝 response_format 参数。
+
+    部分本地 OpenAI 兼容服务（或旧版模型）不支持 json_object，会返回 400/422。
+    只有错误信息里明确提到 response_format / json_object 等才降级，
+    避免把真正的参数错误或上下文超限误判成格式问题。
+    """
+    if response.status_code not in (400, 422):
+        return False
+    body = response.text.lower()
+    return any(
+        marker in body
+        for marker in (
+            "response_format",
+            "response format",
+            "json_object",
+            "json mode",
+            "json_schema",
+        )
+    )
+
+
 # 程序会自动追加的尾部信息。模型常常自己抢先写一遍，而且会照抄原简介里
 # 指向「相关视频」的链接（实测把上一集的 URL 当成本集原视频链接），
 # 所以这里把它们剥掉，统一由 compose_desc 用真实数据补齐。
@@ -175,9 +197,13 @@ class Translator:
         self.profile = profile or DomainProfile.default()
         self.client = httpx.Client(
             base_url=config.llm_base.rstrip("/"),
-            timeout=httpx.Timeout(120.0, connect=15.0),
+            timeout=httpx.Timeout(
+                config.llm_timeout,
+                connect=config.llm_connect_timeout,
+            ),
             trust_env=False,  # 避免走系统代理
         )
+        self._send_response_format = config.should_send_response_format()
 
     def close(self) -> None:
         self.client.close()
@@ -196,25 +222,92 @@ class Translator:
                 {"role": "user", "content": user},
             ],
             "temperature": temperature,
-            "response_format": {"type": "json_object"},
             # 必须显式设上限：不设时服务端会按上下文窗口估算"预期输出"，
             # 这个估算值常常超过账户的 OTPM 配额，直接报 Request too large。
             "max_tokens": self.config.llm_max_output_tokens,
         }
-        if self.config.llm_thinking:
+        if self._send_response_format:
+            payload["response_format"] = {"type": "json_object"}
+        # thinking 是云厂商扩展参数，本地服务不认识它；本地模式一律不发送。
+        if self.config.llm_thinking and not self.config.is_local:
             payload["thinking"] = {"type": self.config.llm_thinking}
         return payload
+
+    def _auth_key(self) -> str:
+        if self.config.llm_key:
+            return self.config.llm_key
+        # 本地服务通常不校验鉴权；给个占位值，兼容要求 Authorization 非空的服务。
+        return "local" if self.config.is_local else ""
+
+    def _endpoint(self) -> str:
+        return f"{self.config.llm_base.rstrip('/')}/chat/completions"
+
+    def _connection_error(self, exc: Exception) -> str:
+        target = self._endpoint()
+        model = self.config.llm_model
+        if self.config.is_local:
+            return (
+                f"无法连接本地模型服务（{target}，模型 {model}）："
+                f"{type(exc).__name__}: {exc}\n"
+                "请检查本地服务是否已启动、地址和模型名是否正确：\n"
+                "  1. 启动服务（llama-server / Ollama / LM Studio / vLLM）；\n"
+                f"  2. VTRANS_LLM_BASE 当前为 {self.config.llm_base}，"
+                "llama-server 默认 http://127.0.0.1:8080/v1，"
+                "Ollama 默认 http://127.0.0.1:11434/v1，"
+                "LM Studio 默认 http://127.0.0.1:1234/v1，"
+                "vLLM 默认 http://127.0.0.1:8000/v1；\n"
+                f"  3. VTRANS_LLM_MODEL 当前为 {model}，"
+                "Ollama 需填 `ollama list` 里的模型名。"
+            )
+        return (
+            f"无法连接模型服务（{target}，模型 {model}）："
+            f"{type(exc).__name__}: {exc}\n"
+            "请检查网络、VTRANS_LLM_BASE 与 VTRANS_LLM_MODEL 是否正确。"
+        )
+
+    def _timeout_error(self, exc: Exception) -> str:
+        target = self._endpoint()
+        model = self.config.llm_model
+        if self.config.is_local:
+            return (
+                f"本地模型服务响应超时（{target}，模型 {model}，"
+                f"超时 {self.config.llm_timeout:g}s）："
+                f"{type(exc).__name__}: {exc}\n"
+                "本地模型生成较慢，可调大 VTRANS_LLM_TIMEOUT，"
+                "或调小 VTRANS_BATCH_SIZE / VTRANS_MAX_OUTPUT_TOKENS。"
+            )
+        return (
+            f"模型服务响应超时（{target}，模型 {model}，"
+            f"超时 {self.config.llm_timeout:g}s）："
+            f"{type(exc).__name__}: {exc}"
+        )
+
+    def _post(self, payload: dict) -> httpx.Response:
+        try:
+            return self.client.post(
+                "/chat/completions",
+                headers={"Authorization": f"Bearer {self._auth_key()}"},
+                json=payload,
+            )
+        except httpx.TimeoutException as exc:
+            raise TranslationError(self._timeout_error(exc)) from exc
+        except httpx.RequestError as exc:
+            raise TranslationError(self._connection_error(exc)) from exc
 
     def _chat(self, system: str, user: str, *, temperature: float = 0.2) -> str:
         """调模型。遇到网关/服务端临时故障时退避重试。"""
         last_error: Exception | None = None
         for attempt in range(self.config.llm_max_retries):
             with gate.llm():
-                response = self.client.post(
-                    "/chat/completions",
-                    headers={"Authorization": f"Bearer {self.config.llm_key}"},
-                    json=self._payload(system, user, temperature),
-                )
+                payload = self._payload(system, user, temperature)
+                response = self._post(payload)
+                if self._send_response_format and _response_format_rejected(response):
+                    # 部分本地服务不支持 response_format=json_object，去掉后再试一次。
+                    # 记住降级结果，后续批次不再反复撞这个 400。
+                    self._send_response_format = False
+                    log_mod.log("    服务端不支持 response_format，去掉该参数后重试")
+                    payload = self._payload(system, user, temperature)
+                    response = self._post(payload)
             if _needs_split(response):
                 raise BatchOverflow(response.text[:300])
             if response.status_code in RETRYABLE_STATUS or _is_transient(response):
