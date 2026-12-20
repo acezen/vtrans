@@ -18,8 +18,38 @@ from .state import CollectionState, State
 app = typer.Typer(help="YouTube 视频下载、字幕翻译、B 站自动投稿", no_args_is_help=True)
 
 
-def _config(home: Path | None) -> Config:
-    return Config(home=home) if home else Config()
+def _config(
+    home: Path | None,
+    *,
+    llm_provider: str | None = None,
+    llm_base: str | None = None,
+    llm_model: str | None = None,
+) -> Config:
+    kwargs: dict = {}
+    if home is not None:
+        kwargs["home"] = home
+    if llm_provider is not None:
+        provider = llm_provider.strip().lower()
+        if provider not in ("cloud", "local"):
+            raise typer.BadParameter("--llm 只支持 cloud 或 local")
+        kwargs["llm_provider"] = provider
+    if llm_base is not None:
+        kwargs["llm_base"] = llm_base
+    if llm_model is not None:
+        kwargs["llm_model"] = llm_model
+    try:
+        return Config(**kwargs)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def _llm_provider_option(llm: str | None, local_llm: bool) -> str | None:
+    """合并 --llm 与 --local-llm 两个选项。"""
+    if local_llm:
+        if llm is not None and llm.strip().lower() != "local":
+            raise typer.BadParameter("--local-llm 与 --llm cloud 不能同时使用")
+        return "local"
+    return llm
 
 
 def _profile(path: Path | None) -> DomainProfile:
@@ -52,13 +82,34 @@ def run(
         "--allow-partial",
         help="多 P 模式下允许用已就绪的分 P 先投，不等全部就绪",
     ),
+    llm: str = typer.Option(
+        None,
+        "--llm",
+        help="翻译模型来源：cloud（默认，云端 API）或 local（本地 OpenAI 兼容服务）",
+    ),
+    local_llm: bool = typer.Option(
+        False,
+        "--local-llm",
+        help="等价于 --llm local，启用本地模型翻译",
+    ),
+    llm_base: str = typer.Option(
+        None, "--llm-base", help="临时覆盖 VTRANS_LLM_BASE"
+    ),
+    llm_model: str = typer.Option(
+        None, "--llm-model", help="临时覆盖 VTRANS_LLM_MODEL"
+    ),
 ) -> None:
     """下载 → 规整字幕 → 翻译 → 投稿 → 盯审核推字幕（可用 VTRANS_AUTO_FOLLOW=0 关掉）。
 
     传多个地址时并行跑，各任务互不影响；单个视频失败不会中断其它视频。
     传播放列表地址时默认每集单独投稿，加 `--multi-part` 则合成一个多 P 稿件。
     """
-    config = _config(home)
+    config = _config(
+        home,
+        llm_provider=_llm_provider_option(llm, local_llm),
+        llm_base=llm_base,
+        llm_model=llm_model,
+    )
     domain = _profile(profile)
 
     # 播放列表地址单独处理：展开成有序的分 P 清单
@@ -204,9 +255,19 @@ def resume(
     jobs: int = typer.Option(
         0, "--jobs", "-j", help="并发数，默认取 VTRANS_JOBS（3）；1 表示串行"
     ),
+    llm: str = typer.Option(
+        None,
+        "--llm",
+        help="翻译模型来源：cloud（默认，云端 API）或 local（本地 OpenAI 兼容服务）",
+    ),
+    local_llm: bool = typer.Option(
+        False,
+        "--local-llm",
+        help="等价于 --llm local，启用本地模型翻译",
+    ),
 ) -> None:
     """等审核通过后推送中英双轨字幕；推送完成即结束。"""
-    config = _config(home)
+    config = _config(home, llm_provider=_llm_provider_option(llm, local_llm))
     had_error = False
 
     # 多 P 集合与普通任务分开推进：集合要按分 P 对 cid，单任务做不到

@@ -23,6 +23,11 @@ USER_AGENT = (
 )
 REFERER = "https://www.bilibili.com"
 
+# 本地 OpenAI 兼容服务的默认地址（llama-server 默认端口 8080）。
+# Ollama 默认 http://127.0.0.1:11434/v1，LM Studio 默认 http://127.0.0.1:1234/v1，
+# vLLM 默认 http://127.0.0.1:8000/v1，都可通过 VTRANS_LLM_BASE 覆盖。
+DEFAULT_LOCAL_LLM_BASE = "http://127.0.0.1:8080/v1"
+
 
 def _env_path(name: str, default: Path) -> Path:
     raw = os.environ.get(name)
@@ -70,6 +75,22 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default)
 
 
+def _env_opt(name: str) -> str | None:
+    """读取可选数值型配置：未设置或空字符串时返回 None，交给默认值逻辑。"""
+    raw = os.environ.get(name)
+    return raw if raw not in (None, "") else None
+
+
+def _env_int_opt(name: str) -> int | None:
+    raw = _env_opt(name)
+    return int(raw) if raw is not None else None
+
+
+def _env_float_opt(name: str) -> float | None:
+    raw = _env_opt(name)
+    return float(raw) if raw is not None else None
+
+
 @dataclass
 class Config:
     """所有可调参数集中在此，便于 CLI 覆盖。"""
@@ -111,13 +132,19 @@ class Config:
 
     # 翻译（OpenAI 兼容接口）
     # 密钥只从环境变量或 .env 读取，**不要硬编码进源码**。
+    # provider=cloud（默认）走云端 API；provider=local 走本地 OpenAI 兼容服务
+    # （llama-server / Ollama / LM Studio / vLLM 等），本地模式不要求 API Key。
+    llm_provider: str = field(default_factory=lambda: _env("VTRANS_LLM_PROVIDER", "cloud"))
     llm_base: str = field(default_factory=lambda: _env("VTRANS_LLM_BASE", ""))
     llm_key: str = field(default_factory=lambda: _env("VTRANS_LLM_KEY", ""))
     llm_model: str = field(default_factory=lambda: _env("VTRANS_LLM_MODEL", ""))
 
     # 每批 cue 数。批量越大请求数越少，但单次输出也更长、更易被截断。
-    # 50 条 ≈ 2400 输出 token，在主流模型的输出上限内还有充足余量。
-    batch_size: int = field(default_factory=lambda: int(_env("VTRANS_BATCH_SIZE", "50")))
+    # 云端默认 50 条 ≈ 2400 输出 token，在主流模型的输出上限内还有充足余量；
+    # 本地模型上下文/输出更小，默认降到 20 条，可用 VTRANS_BATCH_SIZE 覆盖。
+    batch_size: int | None = field(
+        default_factory=lambda: _env_int_opt("VTRANS_BATCH_SIZE")
+    )
     context_size: int = 3
 
     # 思考链开关。reasoning 模型的 reasoning_tokens 与正文共享 max_tokens，
@@ -129,13 +156,33 @@ class Config:
 
     # 单请求输出上限。仍要显式设置：不设时服务端按上下文窗口估算预期输出，
     # 估算值可能顶到账户配额而直接报错。给足余量，避免输出被截断后反复补译。
-    llm_max_output_tokens: int = field(
-        default_factory=lambda: int(_env("VTRANS_MAX_OUTPUT_TOKENS", "8000"))
+    # 云端默认 8000；本地模型默认 2048，可用 VTRANS_MAX_OUTPUT_TOKENS 覆盖。
+    llm_max_output_tokens: int | None = field(
+        default_factory=lambda: _env_int_opt("VTRANS_MAX_OUTPUT_TOKENS")
     )
 
     # 服务端临时故障时的重试次数（429/5xx/连接抖动）。
-    llm_max_retries: int = field(
-        default_factory=lambda: int(_env("VTRANS_LLM_RETRIES", "4"))
+    # 云端默认 4 次，本地默认 3 次。
+    llm_max_retries: int | None = field(
+        default_factory=lambda: _env_int_opt("VTRANS_LLM_RETRIES")
+    )
+
+    # 单请求超时（秒）与连接超时。本地模型生成更慢，默认放宽到 600s；
+    # 云端保持 120s。两者都可用 VTRANS_LLM_TIMEOUT / VTRANS_LLM_CONNECT_TIMEOUT 覆盖。
+    llm_timeout: float | None = field(
+        default_factory=lambda: _env_float_opt("VTRANS_LLM_TIMEOUT")
+    )
+    llm_connect_timeout: float | None = field(
+        default_factory=lambda: _env_float_opt("VTRANS_LLM_CONNECT_TIMEOUT")
+    )
+
+    # response_format 策略：
+    # - auto：云端发送 json_object；本地默认不发送（部分本地服务不支持）
+    # - json：总是发送
+    # - none：从不发送
+    # 即使发送了，服务端明确拒绝 response_format 时 Translator 也会自动去掉并重试一次。
+    llm_response_format: str = field(
+        default_factory=lambda: _env("VTRANS_LLM_RESPONSE_FORMAT", "auto")
     )
 
     # 投稿参数
@@ -168,8 +215,9 @@ class Config:
 
     # LLM 并发上限。翻译本身有重试和退避，但并发过高会一直在退避里空转，
     # 反而不如老老实实 2 路。
-    llm_concurrency: int = field(
-        default_factory=lambda: int(_env("VTRANS_LLM_CONCURRENCY", "2"))
+    # 本地模型通常单请求就占满算力，默认 1 路；可用 VTRANS_LLM_CONCURRENCY 覆盖。
+    llm_concurrency: int | None = field(
+        default_factory=lambda: _env_int_opt("VTRANS_LLM_CONCURRENCY")
     )
 
     # YouTube 登录态（Netscape 格式 cookies.txt，可选）。
@@ -210,6 +258,51 @@ class Config:
         self.work_dir = self.home / "work"
         self.db_path = self.home / "state.db"
 
+        self.llm_provider = (self.llm_provider or "cloud").strip().lower()
+        if self.llm_provider not in ("cloud", "local"):
+            raise ValueError(
+                f"不支持的 VTRANS_LLM_PROVIDER：{self.llm_provider!r}"
+                "（只支持 cloud 或 local）"
+            )
+        self.llm_response_format = (
+            self.llm_response_format or "auto"
+        ).strip().lower()
+        if self.llm_response_format not in ("auto", "json", "none"):
+            raise ValueError(
+                f"不支持的 VTRANS_LLM_RESPONSE_FORMAT：{self.llm_response_format!r}"
+                "（只支持 auto、json 或 none）"
+            )
+
+        # 本地模式允许不写 base，默认指向 llama-server；模型名必须显式指定。
+        if self.is_local and not self.llm_base:
+            self.llm_base = DEFAULT_LOCAL_LLM_BASE
+
+        # provider 相关默认值：环境变量/构造参数显式给了就用显式的。
+        if self.batch_size is None:
+            self.batch_size = 20 if self.is_local else 50
+        if self.llm_max_output_tokens is None:
+            self.llm_max_output_tokens = 2048 if self.is_local else 8000
+        if self.llm_max_retries is None:
+            self.llm_max_retries = 3 if self.is_local else 4
+        if self.llm_concurrency is None:
+            self.llm_concurrency = 1 if self.is_local else 2
+        if self.llm_timeout is None:
+            self.llm_timeout = 600.0 if self.is_local else 120.0
+        if self.llm_connect_timeout is None:
+            self.llm_connect_timeout = 15.0
+
+    @property
+    def is_local(self) -> bool:
+        return self.llm_provider == "local"
+
+    def should_send_response_format(self) -> bool:
+        """是否在请求里携带 response_format=json_object。"""
+        if self.llm_response_format == "json":
+            return True
+        if self.llm_response_format == "none":
+            return False
+        return not self.is_local
+
     def ensure_dirs(self) -> None:
         self.work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -230,6 +323,31 @@ class Config:
         )
 
     def require_llm(self) -> None:
+        if self.is_local:
+            missing = [
+                name
+                for name, value in (
+                    ("VTRANS_LLM_BASE", self.llm_base),
+                    ("VTRANS_LLM_MODEL", self.llm_model),
+                )
+                if not value
+            ]
+            if missing:
+                raise RuntimeError(
+                    f"缺少本地模型配置：{', '.join(missing)}\n"
+                    "本地模式（VTRANS_LLM_PROVIDER=local）不需要云端 API Key，"
+                    "但需要本地 OpenAI 兼容服务地址和模型名。\n"
+                    "请在 .env 或环境变量中配置，例如：\n"
+                    "  VTRANS_LLM_PROVIDER=local\n"
+                    f"  VTRANS_LLM_BASE={DEFAULT_LOCAL_LLM_BASE}  "
+                    "# llama-server 默认；Ollama 用 http://127.0.0.1:11434/v1\n"
+                    "  VTRANS_LLM_MODEL=qwen2.5:14b  "
+                    "# Ollama 模型名，或 llama-server 加载的模型名\n"
+                    "  VTRANS_LLM_KEY=  # 可留空\n"
+                    "也可以用 `vtrans run <url> --llm local` 临时启用本地模式。"
+                )
+            return
+
         missing = [
             name
             for name, value in (

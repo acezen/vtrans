@@ -51,13 +51,59 @@ vtrans check               # 校验登录态
 
 登录态只能扫码获得：`biliup` 需要 `token_info.access_token`（手机端 OAuth 令牌），浏览器 cookie 里没有。
 
+## 本地模型翻译（可选）
+
+默认走云端 OpenAI 兼容 API，行为不变。需要离线/本地模型时显式启用本地模式：
+
+```bash
+# 方式一：环境变量或 .env
+VTRANS_LLM_PROVIDER=local
+VTRANS_LLM_BASE=http://127.0.0.1:8080/v1
+VTRANS_LLM_MODEL=local-model
+VTRANS_LLM_KEY=
+
+# 方式二：命令行临时指定（仍读取 VTRANS_LLM_BASE / VTRANS_LLM_MODEL）
+vtrans run URL --llm local          # 或 --local-llm
+vtrans resume --llm local
+
+# 也可用命令行覆盖地址和模型名
+vtrans run URL --llm local --llm-base http://127.0.0.1:11434/v1 --llm-model qwen2.5:14b
+```
+
+本地模式**不需要 API Key**（`VTRANS_LLM_KEY` 留空即可；服务要求非空鉴权时会发送占位
+`Bearer local`）。`VTRANS_LLM_BASE` 留空时默认 `http://127.0.0.1:8080/v1`（llama-server
+默认端口），`VTRANS_LLM_MODEL` 必须填写。
+
+常见本地服务：
+
+| 服务 | `VTRANS_LLM_BASE` | 模型名 / 启动示例 |
+|---|---|---|
+| llama.cpp `llama-server` | `http://127.0.0.1:8080/v1` | `llama-server -m /path/to/model.gguf --port 8080`；模型名任意非空（如 `local-model`） |
+| Ollama | `http://127.0.0.1:11434/v1` | `ollama serve && ollama pull qwen2.5:14b`；模型名填 `qwen2.5:14b` |
+| LM Studio | `http://127.0.0.1:1234/v1` | 启动本地服务器后填界面上显示的模型名 |
+| vLLM | `http://127.0.0.1:8000/v1` | 模型名填 `--served-model-name` 指定的名字 |
+
+本地模式会适配本地服务的常见差异：
+
+- 不发送云厂商扩展参数 `thinking`；
+- `response_format` 由 `VTRANS_LLM_RESPONSE_FORMAT` 控制：`auto`（默认，云端发送、本地不发送）、
+  `json`（总是发送）、`none`（从不发送）；即使发送后服务端返回 400/422 明确拒绝，
+  也会自动去掉该参数并重试一次，后续批次不再发送；
+- 默认参数更适合本地模型：`batch_size=20`、`max_output_tokens=2048`、
+  `llm_concurrency=1`、`llm_retries=3`、`llm_timeout=600s`、`connect_timeout=15s`，
+  均可用 `VTRANS_BATCH_SIZE` / `VTRANS_MAX_OUTPUT_TOKENS` / `VTRANS_LLM_CONCURRENCY` /
+  `VTRANS_LLM_RETRIES` / `VTRANS_LLM_TIMEOUT` / `VTRANS_LLM_CONNECT_TIMEOUT` 覆盖；
+- 上下文或输出超限时仍沿用 `BatchOverflow` 自动二分重试；
+- 连接失败时会明确提示检查本地服务是否启动、`VTRANS_LLM_BASE` 地址和
+  `VTRANS_LLM_MODEL` 模型名。
+
 ## 命令
 
 | 命令 | 作用 |
 |---|---|
-| `vtrans run URL...` | 全流程，可传多个并行；也接受裸 video_id 与播放列表；`--dry-run` 不真投稿，`--profile` 指定档案，`-j N` 指定并发，`--multi-part` 合成多 P 稿件，`--allow-partial` 允许部分分 P 先投 |
+| `vtrans run URL...` | 全流程，可传多个并行；也接受裸 video_id 与播放列表；`--dry-run` 不真投稿，`--profile` 指定档案，`-j N` 指定并发，`--multi-part` 合成多 P 稿件，`--allow-partial` 允许部分分 P 先投，`--llm local`/`--local-llm` 使用本地模型 |
 | `vtrans status` / `log ID` | 任务列表 / 单个任务的事件流 |
-| `vtrans resume [ID...] --wait` | 投稿后中断：接着盯审核并推字幕；多个 ID 并行，集合按分 P 逐个推 |
+| `vtrans resume [ID...] --wait` | 投稿后中断：接着盯审核并推字幕；多个 ID 并行，集合按分 P 逐个推；同样支持 `--llm local` |
 | `vtrans retry ID` | 失败后回退到最早缺失阶段；传播放列表 ID 则只重置失败的分 P |
 
 `run` 阻塞到字幕推送完成，长任务建议 `nohup ... &`；设 `VTRANS_AUTO_FOLLOW=0` 则在投稿后退出。
@@ -153,6 +199,8 @@ pending → preparing → ready → published → done
 | `en` 轨间歇 429 而 `en-orig` 正常 | 两者是同一份英文；按候选列表逐个请求，拿到即停，不一次请求 4 条轨 |
 | 多 P 上传撞 601「上传视频过快」 | 账号级限流，与文件大小无关；降低 `--limit` 并多轮退避，仍不行只能等冷却 |
 | reasoning 模型正文为空 | `thinking: disabled` |
+| 本地服务不认识 `thinking` / `response_format` | 本地模式不发 `thinking`；`response_format` 默认不发，服务端拒绝时自动去掉重试 |
+| 本地模型连接失败 | 报错给出当前地址与模型名，并提示检查服务是否启动、端口与模型名是否匹配 |
 
 ## 已知限制
 
